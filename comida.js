@@ -1,7 +1,7 @@
 /* Fuerza · Comida: photograph a meal and get a rough estimate of calories, macros and micronutrients.
  * Only shown to users with "food": true in users.json.
  * Data (private repo): users/<id>/food/profile.json   targets per day type, supplements, quick items (written by Claude)
- *                      users/<id>/food/days.json      per-date overrides {"2026-12-13": {"type": "long", "off": ["zinc"]}}
+ *                      users/<id>/food/days.json      per-date overrides {"2026-12-13": {"type": "long", "off": [...], "on": ["psyllium"]}}
  *                      users/<id>/food/meals/<id>.json one meal: {id, date, time, slot, title, note, photo, status, est, by}
  *                      users/<id>/food/img/<id>.jpg    photo (≤1024 px), deleted after 60 days
  * Estimates come either from the Claude API right on the phone (own API key, kept on this device only) or later from
@@ -48,7 +48,9 @@ const FOOD = (() => {
     return Object.assign({key: k}, (P.dayTypes || DEFAULT_TYPES)[k] || Object.values(P.dayTypes || DEFAULT_TYPES)[0]);
   }
   const mealsOn = date => Object.values(C.meals).filter(m => m.date === date).sort((a, b) => (a.time || '').localeCompare(b.time || ''));
-  const suppsOn = date => { const off = (C.days[date] || {}).off || []; return (profile().supplements || []).filter(s => !off.includes(s.id)); };
+  // daily supplements count unless unticked ("off"); "optional": true ones (e.g. psyllium) only when ticked ("on")
+  const taken = (s, d) => s.optional ? (d.on || []).includes(s.id) : !(d.off || []).includes(s.id);
+  const suppsOn = date => (profile().supplements || []).filter(s => taken(s, C.days[date] || {}));
   function totals(date, withSupps = true) {
     const t = {kcal: 0, protein: 0, carbs: 0, fat: 0, satFat: 0, fiber: 0, sugar: 0, micros: {}, pending: 0, n: 0};
     const add = (e, f = 1) => {
@@ -333,10 +335,11 @@ Write "title" (max 6 words), item names and "comment" in Spanish (Spain), addres
     if (allPending) html += `<div class="card"><p class="small" style="margin:0">⏳ <b>${allPending}</b> plato${allPending > 1 ? 's' : ''} sin estimar. ${c.key ? '' : 'Pídeselo a Claude en el chat: <i>«estima mis comidas pendientes»</i>.'}</p>
       ${c.key ? '<button class="btn small" data-f="pending" style="margin-top:8px">Estimar ahora</button>' : ''}</div>`;
     html += `<div class="card"><h3>Platos</h3>${list.length ? `<ul class="list">${list.map(mealRow).join('')}</ul>` : `<p class="mut small">Nada apuntado ${isToday ? 'todavía' : 'ese día'}. Haz una foto antes de comer.</p>`}</div>`;
-    const supps = P.supplements || [], off = (C.days[date] || {}).off || [];
-    if (supps.length) html += `<details class="card"><summary><b>💊 Suplementos</b> <span class="mut small">${supps.length - off.length}/${supps.length} tomados</span></summary>
-      <ul class="list" style="margin-top:8px">${supps.map(s => `<li><label class="row grow" style="gap:10px"><input type="checkbox" data-supp="${esc(s.id)}" ${off.includes(s.id) ? '' : 'checked'}><span class="grow small">${esc(s.name)}<span class="mut"> · ${esc(s.when || '')}</span></span></label></li>`).join('')}</ul>
-      <p class="tiny mut">Se suman solos cada día. Desmarca lo que no hayas tomado.</p></details>`;
+    const supps = P.supplements || [], dd = C.days[date] || {}, nOn = supps.filter(s => taken(s, dd)).length;
+    const optLeft = supps.filter(s => s.optional && !taken(s, dd));
+    if (supps.length) html += `<details class="card" ${S.ui.suppOpen === date ? 'open' : ''}><summary><b>💊 Suplementos</b> <span class="mut small">${nOn}/${supps.length} tomados${optLeft.length ? ` · ¿${esc(optLeft.map(s => s.short || s.name).join(', '))}?` : ''}</span></summary>
+      <ul class="list" style="margin-top:8px">${supps.map(s => `<li><label class="row grow" style="gap:10px"><input type="checkbox" data-supp="${esc(s.id)}" ${taken(s, dd) ? 'checked' : ''}><span class="grow small">${esc(s.name)}<span class="mut"> · ${esc(s.when || '')}${s.optional ? ' · márcalo si lo tomas' : ''}</span></span></label></li>`).join('')}</ul>
+      <p class="tiny mut">Los fijos se suman solos cada día: desmarca lo que no hayas tomado.</p></details>`;
     const mic = P.micros || {};
     if (Object.keys(mic).length && t.n) html += `<details class="card"><summary><b>Vitaminas y minerales</b> <span class="mut small">aprox., con suplementos</span></summary>
       <table class="ftab" style="margin-top:8px">${Object.entries(mic).map(([k, d]) => { const v = t.micros[k] || 0, pc = d.ref ? v / d.ref * 100 : 0; const bad = d.max ? pc > 100 : pc < 60;
@@ -353,7 +356,12 @@ Write "title" (max 6 words), item names and "comment" in Spanish (Spain), addres
     app().onchange = async ev => {
       if (ev.target.id === 'fcam' || ev.target.id === 'fgal') return pick(ev.target);
       const s = ev.target.closest('[data-supp]');
-      if (s) { const o = new Set((C.days[date] || {}).off || []); s.checked ? o.delete(s.dataset.supp) : o.add(s.dataset.supp); await setDay(date, {off: [...o]}); viewDay(date); }
+      if (s) {
+        S.ui.suppOpen = date;                    // keep the card open while ticking several
+        const sp = (profile().supplements || []).find(x => x.id === s.dataset.supp) || {}, key = sp.optional ? 'on' : 'off';
+        const o = new Set((C.days[date] || {})[key] || []); (s.checked === !!sp.optional) ? o.add(sp.id) : o.delete(sp.id);
+        await setDay(date, {[key]: [...o]}); viewDay(date);
+      }
     };
     app().onclick = async ev => {
       const a = ev.target.closest('[data-f]'); if (!a) return;
