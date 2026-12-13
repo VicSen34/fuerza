@@ -3,6 +3,10 @@
 A small offline web app (PWA) for planning and logging home strength sessions for a runner. It works with kettlebells, dumbbells, bands, a pull-up tower, a plyo box and a jump rope.
 The interface is in Spanish and the exercise names are in English.
 
+**Comida** (v0.6, only for users with `"food": true`): photograph a meal and get a rough estimate of calories, macros
+and micronutrients against a target that depends on the day's training. The estimate comes from the Claude API on the
+phone (your own API key, stored only on the device), or later from Claude in a chat session. Photos are kept 60 days.
+
 Open it in Chrome on Android, then use "Añadir a pantalla de inicio" to install it. Workout logs stay on the device, in IndexedDB.
 
 ## Credits

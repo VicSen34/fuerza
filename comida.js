@@ -1,0 +1,485 @@
+/* Fuerza · Comida: photograph a meal and get a rough estimate of calories, macros and micronutrients.
+ * Only shown to users with "food": true in users.json.
+ * Data (private repo): users/<id>/food/profile.json   targets per day type, supplements, quick items (written by Claude)
+ *                      users/<id>/food/days.json      per-date overrides {"2026-12-13": {"type": "long", "off": ["zinc"]}}
+ *                      users/<id>/food/meals/<id>.json one meal: {id, date, time, slot, title, note, photo, status, est, by}
+ *                      users/<id>/food/img/<id>.jpg    photo (≤1024 px), deleted after 60 days
+ * Estimates come either from the Claude API right on the phone (own API key, kept on this device only) or later from
+ * Claude in a chat session, which reads the meals with status "pending" and fills in "est".
+ */
+const FOOD = (() => {
+  const KEEP_DAYS = 60;
+  const SLOTS = [['desayuno', 'Desayuno'], ['media', 'Media mañana'], ['comida', 'Comida'], ['merienda', 'Merienda'], ['cena', 'Cena'], ['snack', 'Snack'], ['otro', 'Otro']];
+  const SLOT = Object.fromEntries(SLOTS);
+  const MACROS = [['protein', 'Proteína', 'g'], ['carbs', 'Hidratos', 'g'], ['fat', 'Grasa', 'g'], ['satFat', 'Grasa saturada', 'g', 'satFatMax'], ['fiber', 'Fibra', 'g']];
+  const MODELS = [
+    ['claude-opus-5-5', 'Opus 5.5 · el más fino (~3 cént./foto)'],
+    ['claude-sonnet-5-5', 'Sonnet 5.5 · equilibrado (~1,5 cént./foto)'],
+    ['claude-haiku-5-5', 'Haiku 5.5 · muy barato (~0,1 cént./foto)'],
+  ];
+  const PRICE = {'claude-opus-5-5': [4, 20], 'claude-sonnet-5-5': [2, 10], 'claude-haiku-5-5': [0.1, 0.5], 'claude-opus-5': [5, 25], 'claude-opus-4-8': [5, 25], 'claude-sonnet-5': [2, 10]};
+  const DEFAULT_TYPES = {rest: {label: 'Descanso', icon: '💪', kcal: 2400, protein: 160, carbs: 270, fat: 70, satFatMax: 20, fiber: 30}};
+
+  let C = null, CU = null;                      // cache of the current user's food data (kv "food_<user>")
+  const urls = {};                              // object URLs of photos fetched from the repo
+  const enabled = () => !!(S.me && S.me.food);
+  const pre = u => `users/${u}/food/`;
+  const mealPath = (u, id) => `${pre(u)}meals/${id}.json`;
+  const imgPath = (u, id) => `${pre(u)}img/${id}.jpg`;
+  const strip = m => { const o = Object.assign({}, m); delete o._sha; return o; };
+  const r1 = v => Math.round((v || 0) * 10) / 10;
+  const r0 = v => Math.round(v || 0);
+  const modelName = id => 'Claude ' + id.replace(/^claude-/, '').replace(/-(\d+)-(\d+)$/, ' $1.$2').replace(/-(\d+)$/, ' $1').replace(/^\w/, c => c.toUpperCase());
+
+  async function cache(u = S.user) {
+    if (C && CU === u) return C;
+    C = Object.assign({meals: {}, profile: null, days: {}, shas: {}, imgs: []}, await DB.get('food_' + u) || {}); CU = u;
+    Object.values(C.meals).forEach(m => { if (m.status === 'busy') m.status = 'pending'; });   // app closed mid-estimate
+    return C;
+  }
+  const save = () => DB.set('food_' + CU, C);
+  const cfg = async () => Object.assign({model: 'claude-opus-5-5', auto: true, usd: 0, n: 0}, await DB.get('foodcfg') || {});
+  const profile = () => (C && C.profile) || {dayTypes: DEFAULT_TYPES, weekly: {}, supplements: [], quick: [], micros: {}};
+
+  /* ---------------------------------------------------------------- day maths */
+  function dayType(date) {
+    const P = profile(), o = C.days[date] || {};
+    const k = o.type || (P.weekly || {})[parseD(date).getDay()] || 'rest';
+    return Object.assign({key: k}, (P.dayTypes || DEFAULT_TYPES)[k] || Object.values(P.dayTypes || DEFAULT_TYPES)[0]);
+  }
+  const mealsOn = date => Object.values(C.meals).filter(m => m.date === date).sort((a, b) => (a.time || '').localeCompare(b.time || ''));
+  const suppsOn = date => { const off = (C.days[date] || {}).off || []; return (profile().supplements || []).filter(s => !off.includes(s.id)); };
+  function totals(date, withSupps = true) {
+    const t = {kcal: 0, protein: 0, carbs: 0, fat: 0, satFat: 0, fiber: 0, sugar: 0, micros: {}, pending: 0, n: 0};
+    const add = (e, f = 1) => {
+      ['kcal', 'protein', 'carbs', 'fat', 'satFat', 'fiber', 'sugar'].forEach(k => t[k] += (e[k] || 0) * f);
+      Object.entries(e.micros || {}).forEach(([k, v]) => t.micros[k] = (t.micros[k] || 0) + (v || 0) * f);
+    };
+    for (const m of mealsOn(date)) { if (m.est) { add(m.est); t.n++; } else t.pending++; }
+    if (withSupps) for (const s of suppsOn(date)) add(Object.assign({micros: Object.fromEntries(Object.entries(s.n || {}).filter(([k]) => k.includes('_')))}, s.n || {}));
+    return t;
+  }
+  function hints(date, t, T) {
+    const out = [], now = new Date(), isToday = date === today(), hour = isToday ? now.getHours() : 24;
+    if (!t.n) return out;
+    const pLeft = T.protein - t.protein;
+    if (pLeft > 25 && hour >= 13) out.push(`Te faltan <b>${r0(pLeft)} g de proteína</b>: ${pLeft > 50 ? 'skyr 200 g + una lata de atún, o pescado/pollo en la cena' : 'un skyr o un cacito de whey'}.`);
+    if (t.satFat > T.satFatMax) out.push(`Grasa saturada <b>${r0(t.satFat)} g</b> (máx. ${T.satFatMax}): ojo con queso, embutido, mantequilla y bollería por el colesterol.`);
+    if (t.kcal > T.kcal * 1.1) out.push(`Vas <b>${r0(t.kcal - T.kcal)} kcal</b> por encima del objetivo de hoy.`);
+    if (!isToday && t.kcal < T.kcal * 0.75 && !t.pending) out.push(`Te quedaste corto (<b>${r0(t.kcal)}</b> de ${T.kcal} kcal). En un día así se pierde músculo y recuperación.`);
+    if (isToday && hour >= 20 && T.kcal - t.kcal > 600 && !t.pending) out.push(`Aún te quedan ~${r0(T.kcal - t.kcal)} kcal: cena completa, sin miedo.`);
+    if (t.fiber < T.fiber * 0.6 && hour >= 20) out.push('Poca fibra hoy: legumbre, avena, fruta o el psyllium.');
+    return out;
+  }
+
+  /* ---------------------------------------------------------------- photos */
+  async function shrink(file, max = 1024, q = 0.72) {
+    let src, w, h;
+    try { src = await createImageBitmap(file, {imageOrientation: 'from-image'}); w = src.width; h = src.height; }
+    catch (e) {
+      src = await new Promise((res, rej) => { const i = new Image(); i.onload = () => res(i); i.onerror = rej; i.src = URL.createObjectURL(file); });
+      w = src.naturalWidth; h = src.naturalHeight;
+    }
+    const k = Math.min(1, max / Math.max(w, h));
+    const c = document.createElement('canvas'); c.width = Math.round(w * k); c.height = Math.round(h * k);
+    c.getContext('2d').drawImage(src, 0, 0, c.width, c.height);
+    return c.toDataURL('image/jpeg', q).split(',')[1];
+  }
+  async function photoB64(m) {
+    const loc = await DB.get('fimg_' + m.id); if (loc) return loc;
+    if (!synced() || !C.imgs.includes(m.id)) return null;
+    const r = await GH.api(`contents/${GH.enc(imgPath(CU, m.id))}?ref=${S.cfg.branch || 'main'}`); if (!r.ok) return null;
+    const j = await r.json(); return (j.content || '').replace(/\s/g, '') || null;
+  }
+  async function photoURL(m) {
+    if (urls[m.id]) return urls[m.id];
+    const loc = await DB.get('fimg_' + m.id); if (loc) return (urls[m.id] = 'data:image/jpeg;base64,' + loc);
+    if (!synced() || !C.imgs.includes(m.id)) return null;
+    const r = await GH.api(`contents/${GH.enc(imgPath(CU, m.id))}?ref=${S.cfg.branch || 'main'}`, {headers: {Accept: 'application/vnd.github.raw'}});
+    if (!r.ok) return null;
+    return (urls[m.id] = URL.createObjectURL(await r.blob()));
+  }
+  function hydratePhotos() {
+    document.querySelectorAll('img[data-fimg]').forEach(async el => {
+      const m = C.meals[el.dataset.fimg]; if (!m) return;
+      const u = await photoURL(m);
+      if (u) { el.src = u; el.classList.add('ok'); } else if (el.dataset.big) el.replaceWith(Object.assign(document.createElement('p'), {className: 'tiny mut', textContent: 'La foto ya no está (se borran a los 2 meses) o aún no se ha subido.'}));
+    });
+  }
+
+  /* ---------------------------------------------------------------- Claude API (on the phone) */
+  const SCHEMA = (() => {
+    const num = {type: 'number'};
+    const micros = {type: 'object', additionalProperties: false,
+      properties: Object.fromEntries(['sodium_mg', 'potassium_mg', 'calcium_mg', 'iron_mg', 'magnesium_mg', 'zinc_mg', 'vitC_mg', 'vitD_ug', 'b12_ug', 'omega3_g'].map(k => [k, num]))};
+    micros.required = Object.keys(micros.properties);
+    const item = {type: 'object', additionalProperties: false, properties: {name: {type: 'string'}, grams: num, kcal: num, protein: num}, required: ['name', 'grams', 'kcal', 'protein']};
+    const props = {title: {type: 'string'}, items: {type: 'array', items: item},
+      kcal: num, protein: num, carbs: num, fat: num, satFat: num, fiber: num, sugar: num, micros,
+      confidence: {type: 'string', enum: ['alta', 'media', 'baja']}, comment: {type: 'string'}};
+    return {type: 'object', additionalProperties: false, properties: props, required: Object.keys(props)};
+  })();
+  function systemPrompt() {
+    return `You estimate the nutrition of meals from a photo and/or a short description, for a nutrition diary app.
+About the person: ${profile().aiContext || 'Adult who wants to eat better and lose a little weight without under-eating.'}
+How to estimate:
+- Estimate what he actually ate: the whole plate or drink shown, unless the note says otherwise (e.g. "media ración", "me dejé la mitad", "2 platos").
+- Identify each component, estimate its grams from plate and cutlery size, and include hidden fats (cooking oil, sauces, dressings) and drinks.
+- Values are for the whole portion: kcal, protein/carbs/fat/satFat/fiber/sugar in grams, and the micronutrients in the units of their names (mg, µg = ug, g).
+- Rough is fine: he does not need precision, but avoid systematic under-estimation. When unsure, pick the most likely portion and lower the confidence.
+- If the image shows no food or drink, return zeros, an empty items list, confidence "baja" and say so in the comment.
+Write "title" (max 6 words), item names and "comment" in Spanish (Spain), addressing him as "tú". The comment is 1-2 short sentences: one practical, encouraging tip linked to his goals (protein, saturated fat, carbs around training), no moralising.`;
+  }
+  async function analyze(m) {
+    const c = await cfg();
+    if (!c.key) throw new Error('Falta la API key (⚙ en Comida)');
+    const content = [];
+    const b64 = m.photo ? await photoB64(m) : null;
+    if (m.photo && !b64) throw new Error('No encuentro la foto');
+    if (b64) content.push({type: 'image', source: {type: 'base64', media_type: 'image/jpeg', data: b64}});
+    const T = dayType(m.date), t = totals(m.date, false);
+    const so = m.est ? {kcal: t.kcal - m.est.kcal, protein: t.protein - m.est.protein} : t;
+    content.push({type: 'text', text: [
+      `Meal: ${SLOT[m.slot] || m.slot || ''} at ${m.time || '?'} on ${m.date} (${T.label} day: target ${T.kcal} kcal, ${T.protein} g protein; before this meal he had logged ${r0(so.kcal)} kcal and ${r0(so.protein)} g protein).`,
+      m.note ? `His note: ${m.note}` : (b64 ? 'No note.' : ''),
+      b64 ? 'Estimate the nutrition of this meal.' : 'There is no photo: estimate from the description.'].filter(Boolean).join('\n')});
+    const body = {model: c.model, max_tokens: 16000, system: systemPrompt(),
+      output_config: {effort: 'low', format: {type: 'json_schema', schema: SCHEMA}}, messages: [{role: 'user', content}]};
+    const headers = {'content-type': 'application/json', 'x-api-key': c.key, 'anthropic-version': '2026-10-21', 'anthropic-dangerous-direct-browser-access': 'true'};
+    if (/^claude-(opus|sonnet)-5-5$/.test(c.model)) { body.fallbacks = 'default'; headers['anthropic-beta'] = 'server-side-fallback-2026-07-01'; }
+    let r;
+    try { r = await fetch('https://api.anthropic.com/v1/messages', {method: 'POST', headers, body: JSON.stringify(body)}); }
+    catch (e) { throw new Error('Sin conexión con la API'); }
+    const j = await r.json().catch(() => ({}));
+    if (!r.ok) {
+      const msg = (j.error && j.error.message) || '';
+      throw new Error(r.status === 401 ? 'API key no válida' : /credit|balance|billing/i.test(msg) ? 'Sin saldo en la cuenta de la API' :
+        r.status === 429 || r.status === 529 ? 'La API está saturada: prueba en un rato' : `API ${r.status}${msg ? ': ' + msg.slice(0, 120) : ''}`);
+    }
+    const u = j.usage || {}, p = PRICE[j.model] || PRICE[c.model] || [4, 20];
+    c.usd = (c.usd || 0) + ((u.input_tokens || 0) + (u.cache_creation_input_tokens || 0) * 1.25 + (u.cache_read_input_tokens || 0) * 0.1) * p[0] / 1e6 + (u.output_tokens || 0) * p[1] / 1e6;
+    c.n = (c.n || 0) + 1; await DB.set('foodcfg', c);
+    if (j.stop_reason === 'refusal') throw new Error('Claude no ha querido analizar esta foto');
+    if (j.stop_reason === 'max_tokens') throw new Error('Respuesta cortada: vuelve a intentarlo');
+    const txt = (j.content || []).filter(b => b.type === 'text').map(b => b.text).join('');
+    let est; try { est = JSON.parse(txt); } catch (e) { throw new Error('Respuesta no válida de la API'); }
+    return {est, model: j.model || c.model};
+  }
+  async function runAnalysis(m, quiet) {
+    m.status = 'busy'; m.error = null; await save();
+    try {
+      const {est, model} = await analyze(m);
+      m.title = m.titleSet ? m.title : est.title || m.title;
+      m.est = est; m.status = 'done'; m.by = 'app:' + model; m.updated = new Date().toISOString();
+      await save();
+      if (!quiet) toast(`${r0(est.kcal)} kcal · ${r0(est.protein)} g proteína`);
+    } catch (e) {
+      m.status = 'pending'; m.error = e.message; await save();
+      if (!quiet) toast(e.message);
+    }
+    await queueMeal(m);              // pending meals go to the repo too, so Claude can estimate them in the chat
+    refresh();
+  }
+  async function analyzePending() {
+    const list = Object.values(C.meals).filter(m => !m.est && m.status !== 'busy');
+    for (const m of list) await runAnalysis(m, true);
+    const left = Object.values(C.meals).filter(m => !m.est).length;
+    toast(left ? `${list.length - left} estimadas, ${left} siguen pendientes` : 'Todo estimado');
+  }
+
+  /* ---------------------------------------------------------------- sync (hooks called from app.js) */
+  async function queueMeal(m) { if (synced()) { await enqueue({t: 'meal', user: CU, id: m.id}); sync(); } }
+  async function shaOf(path) {
+    const r = await GH.api(`contents/${GH.enc(path)}?ref=${S.cfg.branch || 'main'}`, {method: 'GET'});
+    if (r.status === 404) return null; await GH.check(r); return (await r.json()).sha;
+  }
+  async function putB64(path, b64, sha, message) {
+    const body = {message, content: b64, branch: S.cfg.branch || 'main'}; if (sha) body.sha = sha;
+    await GH.check(await GH.api(`contents/${GH.enc(path)}`, {method: 'PUT', body: JSON.stringify(body)}));
+  }
+  async function flushOp(op) {
+    const u = op.user || S.cfg.user; const c = await cache(u);
+    if (op.t === 'fimg') {
+      const b64 = await DB.get('fimg_' + op.id); if (!b64) return;
+      const path = imgPath(u, op.id);
+      try { await putB64(path, b64, null, `app(${u}): foto ${op.id}`); }
+      catch (e) { if (e.status !== 422 && e.status !== 409) throw e; await putB64(path, b64, await shaOf(path), `app(${u}): foto ${op.id}`); }
+      if (!c.imgs.includes(op.id)) c.imgs.push(op.id);
+    } else if (op.t === 'meal') {
+      const m = c.meals[op.id]; if (!m || m.status === 'busy') return;
+      const path = mealPath(u, m.id), msg = `app(${u}): comida ${m.date} ${m.time || ''} ${m.title || ''}`.trim();
+      try { m._sha = await GH.put(path, strip(m), m._sha, msg); }
+      catch (e) { if (e.status !== 422 && e.status !== 409) throw e; m._sha = await GH.put(path, strip(m), await shaOf(path), msg); }
+    } else if (op.t === 'delmeal') {
+      for (const p of [mealPath(u, op.id), op.photo ? imgPath(u, op.id) : null].filter(Boolean)) {
+        const sha = await shaOf(p); if (sha) await GH.del(p, sha, `app(${u}): borrar ${p.split('/').pop()}`);
+      }
+    } else if (op.t === 'fday') {
+      const path = pre(u) + 'days.json';
+      for (let tries = 0; ; tries++) {
+        const cur = await GH.getJSON(path); const d = cur.data || {};
+        if (op.value) d[op.date] = op.value; else delete d[op.date];
+        try { c.shas[path] = await GH.put(path, d, cur.sha, `app(${u}): comida ${op.date}`); break; }
+        catch (e) { if ((e.status === 409 || e.status === 422) && tries < 2) continue; throw e; }
+      }
+    } else return;
+    await save();
+  }
+  async function pull(tree) {
+    if (!enabled()) return;
+    const u = S.cfg.user, c = await cache(u), P = pre(u);
+    const ob = await DB.get('outbox') || [];
+    const pending = new Set(ob.filter(o => o.t === 'meal' || o.t === 'delmeal').map(o => o.id));
+    for (const [k, p] of [['profile', P + 'profile.json'], ['days', P + 'days.json']]) {
+      if (!tree[p] || c.shas[p] === tree[p]) continue;
+      if (k === 'days' && ob.some(o => o.t === 'fday')) continue;           // keep local changes until they are pushed
+      const {data} = await GH.getJSON(p); c[k] = data || (k === 'days' ? {} : null); c.shas[p] = tree[p];
+    }
+    const remote = Object.keys(tree).filter(p => p.startsWith(P + 'meals/') && p.endsWith('.json'));
+    for (const p of remote) {
+      const id = p.slice(P.length + 6, -5), loc = c.meals[id];
+      if ((loc && loc._sha === tree[p]) || pending.has(id) || (loc && loc.status === 'busy')) continue;
+      const {data} = await GH.getJSON(p); if (!data) continue;
+      data._sha = tree[p]; c.meals[id] = data;
+    }
+    for (const id of Object.keys(c.meals)) if (!tree[mealPath(u, id)] && c.meals[id]._sha && !pending.has(id)) delete c.meals[id];
+    c.imgs = Object.keys(tree).filter(p => p.startsWith(P + 'img/')).map(p => p.slice(P.length + 4, -4));
+    await save();
+    await prune(tree, c, u);
+  }
+  /** Photos are kept for 60 days: delete older ones in the repo and on the phone, once a day. */
+  async function prune(tree, c, u) {
+    const t = today(); if (await DB.get('fprune_' + u) === t) return;
+    const cut = addDays(t, -KEEP_DAYS);
+    const old = Object.keys(tree).filter(p => p.startsWith(pre(u) + 'img/') && p.split('/').pop().slice(0, 10) < cut);
+    for (const p of old) { try { await GH.del(p, tree[p], `app(${u}): borrar foto de hace más de 2 meses`); } catch (e) { if (![404, 409, 422].includes(e.status)) throw e; } }
+    for (const m of Object.values(c.meals)) if (m.date < cut) await DB.del('fimg_' + m.id);
+    c.imgs = c.imgs.filter(id => id.slice(0, 10) >= cut); await save();
+    await DB.set('fprune_' + u, t);
+  }
+
+  /* ---------------------------------------------------------------- actions */
+  const nowHM = () => { const d = new Date(); return `${pad(d.getHours())}:${pad(d.getMinutes())}`; };
+  function slotFor(hm) { const h = +hm.slice(0, 2) + (+hm.slice(3) / 60);
+    return h < 11 ? 'desayuno' : h < 12.75 ? 'media' : h < 16.5 ? 'comida' : h < 19.75 ? 'merienda' : 'cena'; }
+  const newId = (date, hm) => `${date}-${hm.replace(':', '')}-${Math.random().toString(36).slice(2, 6)}`;
+  async function addMeal({date, time, slot, note, b64, est, title, by}) {
+    const m = {id: newId(date, time), date, time, slot: slot || slotFor(time), title: title || (b64 ? 'Plato' : (note || 'Comida').slice(0, 40)),
+      note: note || '', photo: !!b64, status: est ? 'done' : 'pending', est: est || null, by: est ? by || 'quick' : null, created: new Date().toISOString()};
+    if (title) m.titleSet = true;
+    if (b64) await DB.set('fimg_' + m.id, b64);
+    C.meals[m.id] = m; await save();
+    const c = await cfg(), now = !est && c.key && c.auto && navigator.onLine !== false;
+    if (synced() && b64) await enqueue({t: 'fimg', user: CU, id: m.id});
+    if (now) { runAnalysis(m); return m; }       // the API answers in a few seconds; the meal is queued after that
+    if (!est) toast(c.key ? 'Guardado: se estimará con conexión' : 'Guardado: pendiente de estimar');
+    await queueMeal(m);
+    return m;
+  }
+  async function setDay(date, patch) {
+    const v = Object.assign({}, C.days[date] || {}, patch);
+    Object.keys(v).forEach(k => (v[k] == null || (Array.isArray(v[k]) && !v[k].length)) && delete v[k]);
+    if (Object.keys(v).length) C.days[date] = v; else delete C.days[date];
+    await save();
+    if (synced()) { await enqueue({t: 'fday', user: CU, date, value: C.days[date] || null}); sync(); }
+  }
+  function scaleEst(e, f) {
+    const o = JSON.parse(JSON.stringify(e));
+    ['kcal', 'protein', 'carbs', 'fat', 'satFat', 'fiber', 'sugar'].forEach(k => o[k] = r1((o[k] || 0) * f));
+    Object.keys(o.micros || {}).forEach(k => o.micros[k] = r1(o.micros[k] * f));
+    (o.items || []).forEach(i => { i.grams = r0(i.grams * f); i.kcal = r0(i.kcal * f); i.protein = r1(i.protein * f); });
+    return o;
+  }
+
+  /* ---------------------------------------------------------------- views */
+  const bar = (v, max, over) => `<div class="fbar ${over ? 'over' : ''}"><i style="width:${Math.min(100, max ? v / max * 100 : 0)}%"></i></div>`;
+  function mealRow(m) {
+    const e = m.est, st = m.status === 'busy' ? '⟳ estimando…' : !e ? `⏳ pendiente${m.error ? ` · ${esc(m.error)}` : ''}` : `${r0(e.kcal)} kcal · ${r0(e.protein)} g prot.`;
+    return `<li><a class="li" href="#/plato/${m.id}">${m.photo ? `<img class="fthumb" data-fimg="${m.id}" alt="">` : `<span class="fthumb ph">${m.by === 'quick' ? '⭐' : '✍️'}</span>`}
+      <div class="grow"><b>${esc(m.title || 'Plato')}</b><div class="mut small">${esc(m.time || '')} · ${esc(SLOT[m.slot] || '')} · ${st}</div></div>›</a></li>`;
+  }
+  function weekHTML(date) {
+    const rows = []; let sk = 0, sp = 0, n = 0;
+    for (let i = 6; i >= 0; i--) {
+      const d = addDays(date, -i), T = dayType(d), t = totals(d); const has = mealsOn(d).length;
+      if (has) { sk += t.kcal; sp += t.protein; n++; }
+      rows.push(`<tr ${d === date ? 'class="on"' : ''}><td><a href="#/comida/${d}">${esc(short(d))}</a> ${T.icon || ''}</td><td class="num">${has ? r0(t.kcal) : '–'}</td><td class="num mut">${T.kcal}</td><td class="num">${has ? r0(t.protein) : '–'}</td><td style="width:30%">${has ? bar(t.kcal, T.kcal, t.kcal > T.kcal * 1.1) : ''}</td></tr>`);
+    }
+    return `<div class="card"><h3>Últimos 7 días</h3><table class="ftab"><tr><th>Día</th><th class="num">kcal</th><th class="num">obj.</th><th class="num">prot.</th><th></th></tr>${rows.join('')}</table>
+      ${n ? `<p class="tiny mut" style="margin-top:8px">Media de los ${n} días con registro: <b>${r0(sk / n)} kcal</b> y <b>${r0(sp / n)} g</b> de proteína.</p>` : ''}</div>`;
+  }
+  async function viewDay(arg) {
+    await cache();
+    if (!enabled()) { app().innerHTML = '<div class="card"><h3>Comida</h3><p class="mut">Esta sección no está activada para este usuario.</p></div>'; return; }
+    const date = arg && /^\d{4}-\d{2}-\d{2}$/.test(arg) ? arg : today(), isToday = date === today();
+    const T = dayType(date), t = totals(date), list = mealsOn(date), c = await cfg(), P = profile();
+    const allPending = Object.values(C.meals).filter(m => !m.est).length;
+    const kOver = t.kcal > T.kcal * 1.1;
+    let html = `<div class="row between"><div><p class="mut small" style="margin:0">${esc(nice(date))}</p><h1 style="margin-top:2px">Comida</h1></div>
+        <div class="row"><a class="btn small ghost" href="#/comida/${addDays(date, -1)}" aria-label="Día anterior">‹</a>${isToday ? '' : `<a class="btn small ghost" href="#/comida">Hoy</a>`}<a class="btn small ghost" href="#/comida/${addDays(date, 1)}" aria-label="Día siguiente">›</a><button class="btn small ghost" data-f="cfg" aria-label="Ajustes de comida">⚙</button></div></div>
+      <div id="syncline" class="tiny mut">${syncLine()}</div>
+      <button class="chip acc" data-f="type" style="border:0;font-size:.9rem">${T.icon || ''} ${esc(T.label)} · ${T.kcal} kcal ▾</button>
+      <div class="card"><div class="row between"><div><div class="mut small">Calorías</div><div class="big-num">${r0(t.kcal)}<span class="mut" style="font-size:1rem"> / ${T.kcal}</span></div></div>
+        <div style="text-align:right" class="small">${t.kcal <= T.kcal ? `Quedan <b>${r0(T.kcal - t.kcal)}</b> kcal` : `<span class="fwarn">+${r0(t.kcal - T.kcal)} kcal</span>`}${t.pending ? `<div class="tiny mut">+ ${t.pending} sin estimar</div>` : ''}</div></div>
+        ${bar(t.kcal, T.kcal, kOver)}
+        ${MACROS.map(([k, lab, u, maxKey]) => { const goal = maxKey ? T[maxKey] : T[k]; const over = maxKey && t[k] > goal;
+          return `<div class="frow"><span>${lab}</span><b class="${over ? 'fwarn' : ''}">${r0(t[k])}<span class="mut"> / ${maxKey ? '≤' : ''}${goal} ${u}</span></b></div>${bar(t[k], goal, over)}`; }).join('')}
+        ${T.tip ? `<p class="tiny mut" style="margin:6px 0 0">${esc(T.tip)}</p>` : ''}</div>`;
+    const hs = hints(date, t, T);
+    if (hs.length) html += `<div class="note">${hs.join('<br>')}</div>`;
+    html += `<div class="row wrap"><button class="btn primary grow" data-f="cam">📷 Foto</button><button class="btn grow" data-f="txt">✍️ Escribir</button><button class="btn grow" data-f="quick">⭐ Rápido</button></div>
+      <p class="tiny mut" style="text-align:center;margin:4px 0 0"><a href="#" data-f="gal">o elegir una foto de la galería</a></p>
+      <input type="file" id="fcam" accept="image/*" capture="environment" hidden><input type="file" id="fgal" accept="image/*" hidden>`;
+    if (allPending) html += `<div class="card"><p class="small" style="margin:0">⏳ <b>${allPending}</b> plato${allPending > 1 ? 's' : ''} sin estimar. ${c.key ? '' : 'Pídeselo a Claude en el chat: <i>«estima mis comidas pendientes»</i>.'}</p>
+      ${c.key ? '<button class="btn small" data-f="pending" style="margin-top:8px">Estimar ahora</button>' : ''}</div>`;
+    html += `<div class="card"><h3>Platos</h3>${list.length ? `<ul class="list">${list.map(mealRow).join('')}</ul>` : `<p class="mut small">Nada apuntado ${isToday ? 'todavía' : 'ese día'}. Haz una foto antes de comer.</p>`}</div>`;
+    const supps = P.supplements || [], off = (C.days[date] || {}).off || [];
+    if (supps.length) html += `<details class="card"><summary><b>💊 Suplementos</b> <span class="mut small">${supps.length - off.length}/${supps.length} tomados</span></summary>
+      <ul class="list" style="margin-top:8px">${supps.map(s => `<li><label class="row grow" style="gap:10px"><input type="checkbox" data-supp="${esc(s.id)}" ${off.includes(s.id) ? '' : 'checked'}><span class="grow small">${esc(s.name)}<span class="mut"> · ${esc(s.when || '')}</span></span></label></li>`).join('')}</ul>
+      <p class="tiny mut">Se suman solos cada día. Desmarca lo que no hayas tomado.</p></details>`;
+    const mic = P.micros || {};
+    if (Object.keys(mic).length && t.n) html += `<details class="card"><summary><b>Vitaminas y minerales</b> <span class="mut small">aprox., con suplementos</span></summary>
+      <table class="ftab" style="margin-top:8px">${Object.entries(mic).map(([k, d]) => { const v = t.micros[k] || 0, pc = d.ref ? v / d.ref * 100 : 0; const bad = d.max ? pc > 100 : pc < 60;
+        return `<tr><td>${esc(d.label)}</td><td class="num ${bad ? 'fwarn' : ''}">${k.endsWith('_g') ? r1(v) : r0(v)} ${k.split('_')[1].replace('ug', 'µg')}</td><td class="num mut">${d.max ? '≤' : ''}${d.ref}</td><td style="width:30%">${bar(v, d.ref, d.max && pc > 100)}</td></tr>`; }).join('')}</table>
+      <p class="tiny mut">Referencias para un adulto (EFSA). Estimación gruesa: mira la tendencia de la semana, no un día.</p></details>`;
+    html += weekHTML(date);
+    app().innerHTML = html;
+    hydratePhotos();
+    const pick = async input => {
+      const f = input.files[0]; if (!f) return;
+      let b64; try { b64 = await shrink(f); } catch (e) { toast('No se pudo leer la foto'); return; }
+      addSheet(date, b64);
+    };
+    app().onchange = async ev => {
+      if (ev.target.id === 'fcam' || ev.target.id === 'fgal') return pick(ev.target);
+      const s = ev.target.closest('[data-supp]');
+      if (s) { const o = new Set((C.days[date] || {}).off || []); s.checked ? o.delete(s.dataset.supp) : o.add(s.dataset.supp); await setDay(date, {off: [...o]}); viewDay(date); }
+    };
+    app().onclick = async ev => {
+      const a = ev.target.closest('[data-f]'); if (!a) return;
+      const f = a.dataset.f;
+      if (f === 'cam') $('#fcam').click();
+      if (f === 'gal') { ev.preventDefault(); $('#fgal').click(); }
+      if (f === 'txt') addSheet(date, null);
+      if (f === 'quick') quickSheet(date);
+      if (f === 'type') typeSheet(date);
+      if (f === 'cfg') cfgSheet();
+      if (f === 'pending') { a.disabled = true; a.textContent = 'Estimando…'; await analyzePending(); }
+    };
+  }
+  function timeFor(date) { return date === today() ? nowHM() : '14:00'; }
+  function addSheet(date, b64) {
+    const hm = timeFor(date);
+    openSheet(`<h2 style="margin-top:0">${b64 ? 'Nuevo plato' : '¿Qué has comido?'}</h2>
+      ${b64 ? `<img class="fbig" src="data:image/jpeg;base64,${b64}" alt="">` : ''}
+      <div class="row" style="gap:8px;margin:8px 0"><input type="time" id="ft" value="${hm}" class="sel"><select id="fs" class="sel grow">${SLOTS.map(([k, l]) => `<option value="${k}" ${k === slotFor(hm) ? 'selected' : ''}>${l}</option>`).join('')}</select></div>
+      <textarea id="fn" rows="${b64 ? 2 : 4}" placeholder="${b64 ? 'Nota opcional: «media ración», «con mayonesa», «2 cervezas»…' : 'Ej.: lentejas con chorizo (un plato hondo), pan, una pera'}"></textarea>
+      <button class="btn primary big" id="fsave" style="margin-top:10px">Guardar</button>
+      <p class="tiny mut">${b64 ? 'La foto se guarda 2 meses en tu repo privado.' : ''}</p>`);
+    $('#ft').onchange = () => { $('#fs').value = slotFor($('#ft').value || hm); };
+    $('#fsave').onclick = async () => {
+      const note = $('#fn').value.trim(), time = $('#ft').value || hm, slot = $('#fs').value;
+      if (!b64 && !note) return toast('Escribe qué has comido');
+      closeSheet(); await addMeal({date, time, slot, note, b64}); viewDay(date);
+    };
+  }
+  function quickSheet(date) {
+    const q = profile().quick || [];
+    openSheet(`<h2 style="margin-top:0">⭐ Rápido</h2><p class="small mut">Lo de siempre, sin foto ni coste.</p>
+      <ul class="list">${q.map(x => `<li><button class="li" style="background:none;border:0;padding:0;font:inherit;color:inherit;text-align:left" data-q="${esc(x.id)}"><div class="grow"><b>${esc(x.title)}</b><div class="mut small">${r0(x.est.kcal)} kcal · ${r0(x.est.protein)} g prot.${x.desc ? ` · ${esc(x.desc)}` : ''}</div></div>＋</button></li>`).join('') || '<li class="mut small">Aún no hay favoritos: pídeselos a Claude.</li>'}</ul>`);
+    $('#sheet').onclick = async ev => {
+      const b = ev.target.closest('[data-q]'); if (!b) return;
+      const x = q.find(i => i.id === b.dataset.q); const hm = timeFor(date);
+      closeSheet(); await addMeal({date, time: hm, slot: x.slot === 'otro' || !x.slot ? slotFor(hm) : x.slot, title: x.title, note: x.desc || '', est: JSON.parse(JSON.stringify(x.est)), by: 'quick'});
+      toast(`${x.title} añadido`); viewDay(date);
+    };
+  }
+  function typeSheet(date) {
+    const P = profile(), cur = dayType(date).key;
+    openSheet(`<h2 style="margin-top:0">Tipo de día</h2><p class="small mut">El objetivo cambia con el entreno: el déficit va en los días suaves.</p>
+      ${Object.entries(P.dayTypes || DEFAULT_TYPES).map(([k, d]) => `<button class="btn big ${k === cur ? 'primary' : ''}" style="margin-bottom:8px;flex-direction:column" data-t="${k}">${d.icon || ''} ${esc(d.label)}<span class="small" style="font-weight:400">${d.kcal} kcal · ${d.protein} g prot. · ${d.carbs} g hidratos</span></button>`).join('')}`);
+    $('#sheet').onclick = async ev => {
+      const b = ev.target.closest('[data-t]'); if (!b) return;
+      const def = (P.weekly || {})[parseD(date).getDay()] || 'rest';
+      closeSheet(); await setDay(date, {type: b.dataset.t === def ? null : b.dataset.t}); viewDay(date);
+    };
+  }
+  async function cfgSheet() {
+    const c = await cfg();
+    openSheet(`<h2 style="margin-top:0">⚙ Estimación con Claude</h2>
+      <p class="small">Con una API key de Anthropic, la estimación sale <b>al momento</b> desde el móvil. Sin ella, los platos quedan pendientes y Claude los estima cuando se lo pidas en el chat.</p>
+      <label class="small mut">API key</label><input type="password" id="fk" class="sel" style="width:100%" autocomplete="off" placeholder="sk-ant-api03-…" value="${esc(c.key || '')}">
+      <label class="small mut" style="display:block;margin-top:10px">Modelo</label><select id="fm" class="sel" style="width:100%">${MODELS.map(([k, l]) => `<option value="${k}" ${k === c.model ? 'selected' : ''}>${l}</option>`).join('')}</select>
+      <label class="row" style="gap:8px;margin-top:12px"><input type="checkbox" id="fa" ${c.auto ? 'checked' : ''}><span class="small">Estimar en cuanto guardo la foto</span></label>
+      <p class="small" style="margin-top:12px">Gastado desde este móvil: <b>~${(c.usd || 0).toFixed(2)} $</b> en ${c.n || 0} estimaciones.</p>
+      <button class="btn primary big" id="fksave">Guardar</button>
+      <p class="tiny mut">La clave se guarda solo en este móvil (no se sube al repo) y solo se envía a api.anthropic.com. Créala en console.anthropic.com → API keys, y si se pierde el móvil, bórrala allí.</p>`);
+    $('#fksave').onclick = async () => {
+      const k = $('#fk').value.trim();
+      await DB.set('foodcfg', Object.assign(c, {key: k || null, model: $('#fm').value, auto: $('#fa').checked}));
+      closeSheet(); toast(k ? 'Guardado' : 'Sin API key: Claude estimará en el chat'); render();
+    };
+  }
+  async function viewMeal(id) {
+    await cache();
+    const m = C.meals[id];
+    if (!m) { app().innerHTML = '<div class="card"><h3>No encuentro ese plato</h3><p><a href="#/comida">Volver</a></p></div>'; return; }
+    const e = m.est, c = await cfg();
+    let html = `<p><a href="#/comida/${m.date}">‹ ${esc(nice(m.date))}</a></p><h1>${esc(m.title || 'Plato')}</h1>
+      <p class="mut small">${esc(m.time || '')} · ${esc(SLOT[m.slot] || '')}${m.by ? ` · ${m.by === 'quick' ? 'favorito' : m.by === 'claude' ? 'estimado por Claude en el chat' : 'estimado con ' + esc(modelName(m.by.replace('app:', '')))}` : ''}</p>
+      ${m.photo ? `<img class="fbig" data-fimg="${m.id}" data-big="1" alt="Foto del plato">` : ''}
+      ${m.note ? `<p class="small">📝 ${esc(m.note)}</p>` : ''}`;
+    if (e) {
+      html += `<div class="card"><div class="row between"><div class="big-num">${r0(e.kcal)}<span class="mut" style="font-size:1rem"> kcal</span></div>${e.confidence ? `<span class="chip ${e.confidence === 'baja' ? 'warn' : 'acc'}">confianza ${esc(e.confidence)}</span>` : ''}</div>
+        <div class="fmac">${MACROS.map(([k, lab]) => `<div><b>${r0(e[k])} g</b><span>${lab}</span></div>`).join('')}</div>
+        ${e.comment ? `<p class="small" style="margin-bottom:0">💬 ${esc(e.comment)}</p>` : ''}</div>`;
+      if ((e.items || []).length) html += `<div class="card"><h3>Qué ve en el plato</h3><table class="ftab"><tr><th>Alimento</th><th class="num">g</th><th class="num">kcal</th><th class="num">prot.</th></tr>
+        ${e.items.map(i => `<tr><td>${esc(i.name)}</td><td class="num">${r0(i.grams)}</td><td class="num">${r0(i.kcal)}</td><td class="num">${r1(i.protein)}</td></tr>`).join('')}</table></div>`;
+      html += `<div class="row wrap"><button class="btn grow" data-m="less">− Comí menos</button><button class="btn grow" data-m="more">+ Comí más</button><button class="btn ghost" data-m="edit">✏️</button></div>`;
+    } else {
+      html += `<div class="card"><p class="small">${m.status === 'busy' ? '⟳ Estimando…' : `⏳ Pendiente de estimar.${m.error ? ` <span class="fwarn">${esc(m.error)}</span>` : ''}`}</p>
+        <p class="tiny mut">${c.key ? '' : 'Sin API key: pídeselo a Claude en el chat («estima mis comidas pendientes»), o mete los números a mano.'}</p>
+        <div class="row wrap"><button class="btn ghost" data-m="edit">✏️ Meter a mano</button></div></div>`;
+    }
+    html += `<div class="row wrap" style="margin-top:12px">${c.key && m.status !== 'busy' ? `<button class="btn" data-m="redo">🔄 ${e ? 'Volver a estimar' : 'Estimar ahora'}</button>` : ''}<button class="btn ghost" data-m="del">🗑 Borrar</button></div>`;
+    app().innerHTML = html;
+    hydratePhotos();
+    app().onclick = async ev => {
+      const a = ev.target.closest('[data-m]'); if (!a) return;
+      const act = a.dataset.m;
+      if (act === 'less' || act === 'more') { m.est = scaleEst(m.est, act === 'less' ? 0.75 : 1.25); m.updated = new Date().toISOString(); await save(); await queueMeal(m); toast(act === 'less' ? '−25 %' : '+25 %'); viewMeal(id); }
+      if (act === 'redo') { a.disabled = true; a.textContent = 'Estimando…'; await runAnalysis(m); }
+      if (act === 'edit') editSheet(m);
+      if (act === 'del') {
+        if (!confirm('¿Borrar este plato?')) return;
+        delete C.meals[id]; await save(); await DB.del('fimg_' + id);
+        if (synced() && m._sha) { await enqueue({t: 'delmeal', user: CU, id, photo: m.photo}); sync(); }
+        else if (synced()) { const ob = (await DB.get('outbox') || []).filter(o => o.id !== id); await DB.set('outbox', ob); }
+        go('#/comida/' + m.date);
+      }
+    };
+  }
+  function editSheet(m) {
+    const e = m.est || {kcal: 0, protein: 0, carbs: 0, fat: 0, satFat: 0, fiber: 0, sugar: 0, micros: {}, items: []};
+    const fld = (k, lab) => `<label class="small" style="flex:1 1 30%">${lab}<input type="number" inputmode="decimal" step="any" class="sel" style="width:100%" data-k="${k}" value="${r1(e[k])}"></label>`;
+    openSheet(`<h2 style="margin-top:0">Editar</h2><label class="small">Nombre<input id="fe-t" class="sel" style="width:100%" value="${esc(m.title || '')}"></label>
+      <div class="row wrap" style="gap:8px;margin-top:8px">${fld('kcal', 'kcal')}${MACROS.map(([k, l]) => fld(k, l)).join('')}</div>
+      <button class="btn primary big" id="fe-s" style="margin-top:12px">Guardar</button>`);
+    $('#fe-s').onclick = async () => {
+      const o = Object.assign({}, e); document.querySelectorAll('#sheet [data-k]').forEach(i => o[i.dataset.k] = parseFloat(String(i.value).replace(',', '.')) || 0);
+      m.est = o; m.title = $('#fe-t').value.trim() || m.title; m.titleSet = true; m.status = 'done'; m.by = m.by || 'manual'; m.updated = new Date().toISOString();
+      await save(); await queueMeal(m); closeSheet(); viewMeal(m.id);
+    };
+  }
+  /** Re-render after a background estimate, only when the user is looking at food. */
+  function refresh() {
+    const [, name, arg] = (location.hash || '').split('/');
+    if (!$('#sheet').hidden) return;
+    if (name === 'comida') viewDay(arg && decodeURIComponent(arg)); else if (name === 'plato') viewMeal(decodeURIComponent(arg));
+  }
+
+  return {enabled, flushOp, pull, viewDay, viewMeal, reset: () => { C = null; CU = null; }};
+})();
+
+views.comida = arg => { FOOD.viewDay(arg); };
+views.plato = arg => { FOOD.viewMeal(arg); };

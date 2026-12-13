@@ -4,7 +4,7 @@
  */
 'use strict';
 
-const VERSION = '0.5.2';
+const VERSION = '0.6.0';
 const $ = (s, el = document) => el.querySelector(s);
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const pad = n => String(n).padStart(2, '0');
@@ -217,7 +217,7 @@ async function flush() {
         try { await GH.put(path, data, cur.sha, op.t === 'plan' ? `app(${op.user}): plan ${op.date || 'semana ' + op.wd}` : `app: rutina ${op.id}`); break; }
         catch (e) { if ((e.status === 409 || e.status === 422) && tries < 2) continue; throw e; }
       }
-    }
+    } else if (typeof FOOD !== 'undefined') await FOOD.flushOp(op);   // comida.js: meals, photos, day overrides
     ob = (await DB.get('outbox') || []).slice(1); await DB.set('outbox', ob);
   }
 }
@@ -254,6 +254,7 @@ async function pull() {
   }
   S.allLogs = await DB.allLogs();
   derive();
+  if (typeof FOOD !== 'undefined') await FOOD.pull(tree);
   if ((await DB.get('outbox') || []).length) await flush();
 }
 window.addEventListener('online', () => sync());
@@ -1390,7 +1391,8 @@ function render() {
   if (!S.cfg && name !== 'inicio') { location.hash = '#/inicio'; return; }
   if (!['sesion', 'fin', 'inicio', 'timer', 'video'].includes(name)) document.body.classList.remove('in-session');
   if (name !== 'video' && name !== 'timer' && 'speechSynthesis' in window) try { speechSynthesis.cancel(); } catch (e) {}
-  const tab = {hoy: 'hoy', rutina: 'hoy', semana: 'semana', rutinas: 'semana', editar: 'semana', historial: 'historial', log: 'historial', ex: 'historial', catalogo: 'catalogo', cat: 'catalogo', ajustes: 'ajustes'}[name];
+  const tab = {hoy: 'hoy', rutina: 'hoy', semana: 'semana', rutinas: 'semana', editar: 'semana', historial: 'historial', log: 'historial', ex: 'historial', catalogo: 'catalogo', cat: 'catalogo', ajustes: 'ajustes', comida: 'comida', plato: 'comida'}[name];
+  const ft = $('#tab-comida'); if (ft) ft.hidden = !(S.me && S.me.food);
   document.querySelectorAll('#tabs a').forEach(a => a.classList.toggle('on', a.dataset.tab === tab));
   app().onclick = null; app().onchange = null; app().oninput = null; $('#sheet').onclick = null;
   (views[name] || views.hoy)(arg && decodeURIComponent(arg));
@@ -1399,7 +1401,7 @@ function render() {
 /** Re-render after a background sync, but never under the user's fingers (session, forms). */
 function softRender() {
   const name = (location.hash || '#/hoy').split('/')[1] || 'hoy';
-  if (['hoy', 'semana', 'historial', 'rutinas'].includes(name) && $('#sheet').hidden) render();
+  if (['hoy', 'semana', 'historial', 'rutinas', 'comida', 'plato'].includes(name) && $('#sheet').hidden) render();
 }
 window.addEventListener('hashchange', render);
 

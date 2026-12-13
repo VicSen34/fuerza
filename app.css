@@ -152,3 +152,26 @@ th{color:var(--mut);font-weight:600;font-size:.78rem}
 .chart{width:100%;height:auto;display:block;margin-top:6px}
 .note.up{background:var(--acc-soft);color:var(--acc);display:flex;gap:10px;align-items:center;justify-content:space-between}
 .up-txt{color:var(--acc);font-weight:600}
+
+/* comida */
+#tabs a[hidden]{display:none}
+.fbar{height:6px;background:var(--chip);border-radius:3px;overflow:hidden;margin:2px 0 10px}
+.fbar i{display:block;height:100%;background:var(--acc)}
+.fbar.over i{background:#D9822B}
+.fwarn{color:#C2621A}
+.frow{display:flex;justify-content:space-between;font-size:.9rem;margin-top:4px}
+.fthumb{width:52px;height:52px;border-radius:12px;object-fit:cover;background:var(--chip);flex:none;display:flex;align-items:center;justify-content:center;font-size:1.4rem}
+img.fthumb:not(.ok){opacity:.35}
+.fbig{display:block;width:100%;max-height:52vh;object-fit:cover;border-radius:var(--r);background:var(--chip);margin:8px 0;min-height:120px}
+.ftab{width:100%;border-collapse:collapse;font-size:.88rem}
+.ftab th{font-size:.72rem;color:var(--mut);text-align:left;font-weight:600;padding:4px}
+.ftab td{padding:5px 4px;border-top:1px solid var(--line);vertical-align:middle}
+.ftab .num{text-align:right;white-space:nowrap}
+.ftab tr.on td{background:var(--acc-soft)}
+.ftab .fbar{margin:0}
+.fmac{display:flex;gap:6px;margin-top:10px;flex-wrap:wrap}
+.fmac div{flex:1 1 18%;background:var(--chip);border-radius:12px;padding:8px 4px;text-align:center}
+.fmac b{display:block;font-size:1.05rem}
+.fmac span{font-size:.68rem;color:var(--mut)}
+details.card summary{cursor:pointer;list-style:none}
+details.card summary::-webkit-details-marker{display:none}
