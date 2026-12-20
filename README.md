@@ -9,6 +9,9 @@ phone (your own API key, stored only on the device), or later from Claude in a c
 
 **Garmin** (v0.7): runs, trail, ski and the rest of the watch's activities, synced every 2 hours by the data repo, appear
 in Hoy, Semana and Historial (km per week, D+, pace, HR zones), and Comida shows the calories the watch says the day burned.
+**Forma** (v0.8): sleep, Body Battery, resting HR, VO2max, training status and load, race predictions against your race
+targets, and fitness age, with 90-day trends. Users without a watch don't see any of it. Users with `"foodOnly": true`
+only see Comida and Ajustes.
 
 Open it in Chrome on Android, then use "Añadir a pantalla de inicio" to install it. Workout logs stay on the device, in IndexedDB.
 

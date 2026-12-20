@@ -4,7 +4,7 @@
  */
 'use strict';
 
-const VERSION = '0.7.0';
+const VERSION = '0.8.0';
 const $ = (s, el = document) => el.querySelector(s);
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const pad = n => String(n).padStart(2, '0');
@@ -138,7 +138,7 @@ function deriveActs() {
     if (merged.has(String(a.id))) { a._log = true; return; }
     const ta = t(a.start); // local time of the watch vs the log's ISO start: same day and within 2 h counts as the same session
     a._log = S.logs.some(l => l.date === a.date && (!l.start || isNaN(ta) || Math.abs(t(l.start) - ta) < 2 * 3600e3)); });
-  S.acts = acts; S.gdays = days;
+  S.acts = acts; S.gdays = days; S.kpis = (R.kpis && R.kpis.updated) ? R.kpis : null;
 }
 const actsOn = date => (S.acts || []).filter(a => a.date === date && !a._log);
 const actsIn = (from, to) => (S.acts || []).filter(a => a.date >= from && a.date <= to && !a._log);
@@ -175,6 +175,76 @@ function garminDayHTML(date) {
   const list = acts.map(a => `${sportOf(a)[0]} ${esc(a.km ? km1(a.km) + ' km' : hmin(a.durationMin))}`).join(' · ');
   return `<p class="small mut" style="margin:6px 0">${burn}${burn && list ? '<br>' : ''}${list}</p>`;
 }
+/* ------------------------------------------------------------------ Garmin KPIs ("Forma")
+ * users/<id>/kpis.json = latest snapshot (VO2max, training status and load, race predictions, fitness age);
+ * the day by day values (sleep, Body Battery, resting HR, HRV, VO2max, load, half-marathon prediction) are in the
+ * "days" of the activities files. Everything is optional: without a watch none of this is shown.
+ */
+const hms = s => { s = Math.round(s); const h = Math.floor(s / 3600); return h ? `${h}:${pad(Math.floor(s % 3600 / 60))}:${pad(s % 60)}` : mmss(s); };
+const toSec = t => (t || '').split(':').reduce((a, b) => a * 60 + (+b || 0), 0);
+const STATUS = {PRODUCTIVE: ['Productivo', 'acc'], MAINTAINING: ['Mantenimiento', ''], RECOVERY: ['Recuperación', ''], PEAKING: ['En pico de forma', 'acc'],
+  UNPRODUCTIVE: ['Improductivo', 'warn'], DETRAINING: ['Perdiendo forma', 'warn'], OVERREACHING: ['Sobrecarga', 'warn'], STRAINED: ['Forzado', 'warn'], NO_STATUS: ['Sin estado', '']};
+const statusOf = k => { if (!k || typeof k !== 'string') return null; const key = Object.keys(STATUS).sort((a, b) => b.length - a.length).find(x => k.startsWith(x)); return key ? STATUS[key] : [cap(k.toLowerCase().replace(/_\d+$/, '').replace(/_/g, ' ')), '']; };
+const ACWR = {LOW: 'baja', OPTIMAL: 'óptima', HIGH: 'alta', VERY_HIGH: 'muy alta'};
+const BALANCE = {AEROBIC_LOW_SHORTAGE: 'te falta rodaje suave (Z2)', AEROBIC_HIGH_SHORTAGE: 'te falta trabajo de umbral / tempo', ANAEROBIC_SHORTAGE: 'te faltan series cortas e intensas',
+  BALANCED: 'equilibrada', ABOVE_TARGETS: 'por encima de lo necesario', BELOW_TARGETS: 'por debajo de lo necesario', AEROBIC_LOW_FOCUS: 'centrada en rodaje suave',
+  AEROBIC_HIGH_FOCUS: 'centrada en umbral', ANAEROBIC_FOCUS: 'centrada en intensidad'};
+const RACE = {half: ['Media maratón', 'half'], marathon: ['Maratón', 'marathon'], '10k': ['10K', '10k'], '5k': ['5K', '5k']};
+const daysTo = d => Math.round((parseD(d) - parseD(today())) / 864e5);
+/** Days with Garmin daily values, newest last; `n` days back from today. */
+function gTrend(key, n = 60) { const from = addDays(today(), -n); return Object.entries(S.gdays || {}).filter(([d, v]) => d >= from && v[key] != null).sort().map(([d, v]) => ({x: d, y: v[key]})); }
+function lastDay(keys) { const ds = Object.keys(S.gdays || {}).sort().reverse(); for (const d of ds) { const v = S.gdays[d]; if (keys.some(k => v[k] != null)) return Object.assign({date: d}, v); } return null; }
+const hasForma = () => !!(S.kpis || Object.keys(S.gdays || {}).length || (S.me && S.me.races || []).some(r => r.date >= today()));
+function nextRace() { return ((S.me && S.me.races) || []).filter(r => r.date >= today()).sort((a, b) => a.date.localeCompare(b.date))[0] || null; }
+function raceLine(r) {
+  if (!r) return '';
+  const K = S.kpis || {}, pred = RACE[r.dist] && K.race && K.race[RACE[r.dist][1]], tgt = r.target ? toSec(r.target) : 0, n = daysTo(r.date);
+  const vs = pred && tgt ? (pred <= tgt ? ` <span class="pr">✓ ya en objetivo</span>` : ` <span class="mut">· te faltan ${mmss(pred - tgt)}</span>`) : '';
+  return `🏁 <b>${esc(r.name)}</b>: ${n === 0 ? '¡hoy!' : n === 1 ? 'mañana' : `en ${n} días`}${pred ? `<br><span class="small">Predicción del reloj <b>${hms(pred)}</b>${tgt ? ` · objetivo ${esc(r.target)}` : ''}${vs}</span>` : r.target ? ` · objetivo ${esc(r.target)}` : ''}`;
+}
+/** Compact card for Hoy: last night, Body Battery, resting HR, VO2max, training status, next race. */
+function formaCard() {
+  if (!hasForma()) return '';
+  const K = S.kpis || {}, d = lastDay(['sleepH', 'sleepScore', 'bbHigh', 'restingHR']) || {}, st = statusOf(K.status);
+  const tile = (v, l) => v != null && v !== '' ? `<div class="grow" style="text-align:center"><div style="font-size:1.25rem;font-weight:700">${v}</div><div class="tiny mut">${l}</div></div>` : '';
+  const tiles = [tile(d.sleepH != null ? `${km1(d.sleepH)} h` : null, `sueño${d.sleepScore ? ' · ' + d.sleepScore : ''}`), tile(d.readiness ?? null, 'disposición'), tile(d.bbHigh ?? null, 'Body Battery'),
+    tile(d.restingHR ?? null, 'FC reposo'), tile(K.vo2max ? km1(K.vo2max) : null, 'VO2max')].filter(Boolean).slice(0, 4).join('');
+  const r = nextRace();
+  return `<a class="card" href="#/forma" style="display:block;text-decoration:none;color:inherit"><div class="row between"><h3 style="margin:0">Forma</h3><span class="small">${st ? `<span class="chip ${st[1]}">${esc(st[0])}</span>` : ''}<span class="mut">›</span></span></div>
+    ${tiles ? `<div class="row" style="margin-top:10px">${tiles}</div>` : ''}
+    ${r ? `<p class="small" style="margin:10px 0 0">${raceLine(r)}</p>` : ''}</a>`;
+}
+function viewForma() {
+  const K = S.kpis || {}, st = statusOf(K.status), d = lastDay(['sleepH', 'sleepScore', 'bbHigh', 'restingHR']) || {};
+  let html = `<a href="#/hoy" class="small">‹ Hoy</a><h1>Forma</h1>${K.updated ? `<p class="tiny mut">Garmin, actualizado ${esc(short(K.updated.slice(0, 10)))} ${esc(K.updated.slice(11, 16))}</p>` : ''}`;
+  const races = ((S.me && S.me.races) || []).filter(r => r.date >= today());
+  if (races.length) html += `<div class="card">${races.map(r => `<p style="margin:6px 0">${raceLine(r)}</p>`).join('')}</div>`;
+  if (K.race) html += `<h2>Predicción de carrera</h2><div class="card"><table>${['5k', '10k', 'half', 'marathon'].map(k => [k, RACE[k]]).map(([k, [lab, f]]) => K.race[f] ? `<tr><td>${lab}</td><td style="text-align:right"><b>${hms(K.race[f])}</b></td><td class="small mut" style="text-align:right">${mmss(K.race[f] / {half: 21.0975, marathon: 42.195, '10k': 10, '5k': 5}[k])}/km</td></tr>` : '').join('')}</table></div>`;
+  if (st || K.acute || K.vo2max) {
+    html += `<h2>Entrenamiento</h2><div class="card">${st ? `<p><span class="chip ${st[1]}" style="font-size:.95rem">${esc(st[0])}</span></p>` : ''}
+      <div class="row" style="text-align:center">${K.vo2max ? `<div class="grow"><div class="big-num">${km1(K.vo2max)}</div><div class="mut small">VO2max</div></div>` : ''}
+      ${K.acute ? `<div class="grow"><div class="big-num">${K.acute}</div><div class="mut small">carga 7 días${K.chronic ? ` <span class="tiny">(crónica ${K.chronic})</span>` : ''}</div></div>` : ''}
+      ${K.acwr ? `<div class="grow"><div class="big-num">${km1(K.acwr)}</div><div class="mut small">ratio aguda/crónica${K.acwrStatus ? ` · ${esc(ACWR[K.acwrStatus] || K.acwrStatus.toLowerCase())}` : ''}</div></div>` : ''}</div>
+      ${K.loadBalance ? `<p class="small" style="margin-top:10px">Carga del último mes: <b>${esc(BALANCE[K.loadBalance] || K.loadBalance.toLowerCase().replace(/_/g, ' '))}</b>${K.loadMonthly ? `<br><span class="tiny mut">suave ${K.loadMonthly.low ?? '–'} · intensa ${K.loadMonthly.high ?? '–'} · anaeróbica ${K.loadMonthly.anaerobic ?? '–'}</span>` : ''}</p>` : ''}
+      ${K.acwr > 1.5 ? '<p class="note">La carga de esta semana sube muy rápido respecto a tu base: ojo con las rodillas, mejor una sesión suave.</p>' : ''}</div>`;
+  }
+  if (K.fitnessAge) html += `<h2>Edad física</h2><div class="card"><div class="row between"><div><div class="big-num">${km1(K.fitnessAge)}<span class="mut" style="font-size:1rem"> años</span></div><div class="mut small">${K.age ? `tienes ${K.age}: ${K.fitnessAge < K.age ? `<span class="pr">${km1(K.age - K.fitnessAge)} años más joven</span>` : 'iguala tu edad'}` : ''}</div></div>
+      ${K.achievableAge ? `<div class="small mut" style="text-align:right">Alcanzable<br><b>${km1(K.achievableAge)}</b></div>` : ''}</div><p class="tiny mut">Según Garmin, a partir de VO2max, FC en reposo, grasa corporal y actividad intensa.</p></div>`;
+  if (d.date) html += `<h2>Recuperación · ${esc(short(d.date))}</h2><div class="card"><table>
+      ${d.sleepH != null ? `<tr><td>Sueño</td><td style="text-align:right"><b>${km1(d.sleepH)} h</b>${d.sleepScore ? ` · nota ${d.sleepScore}` : ''}<div class="tiny mut">profundo ${km1(d.deepH || 0)} h · REM ${km1(d.remH || 0)} h</div></td></tr>` : ''}
+      ${d.readiness != null ? `<tr><td>Disposición para entrenar</td><td style="text-align:right"><b>${d.readiness}</b></td></tr>` : ''}
+      ${d.hrv ? `<tr><td>VFC (noche)</td><td style="text-align:right"><b>${d.hrv} ms</b>${d.hrvStatus ? ` · ${esc(d.hrvStatus.toLowerCase())}` : ''}</td></tr>` : ''}
+      ${d.bbHigh != null ? `<tr><td>Body Battery</td><td style="text-align:right"><b>${d.bbHigh}</b> máx · ${d.bbLow ?? '–'} mín</td></tr>` : ''}
+      ${d.restingHR ? `<tr><td>FC en reposo</td><td style="text-align:right"><b>${d.restingHR}</b> ppm</td></tr>` : ''}
+      ${d.stress ? `<tr><td>Estrés medio</td><td style="text-align:right"><b>${d.stress}</b></td></tr>` : ''}</table></div>`;
+  const charts = [['half', 'Predicción media maratón', v => hms(v).replace(/:\d\d$/, '')], ['vo2max', 'VO2max', v => km1(v)], ['restingHR', 'FC en reposo (ppm)', v => String(Math.round(v))],
+    ['sleepH', 'Horas de sueño', v => km1(v)], ['hrv', 'VFC nocturna (ms)', v => String(Math.round(v))], ['bbHigh', 'Body Battery máximo', v => String(Math.round(v))], ['acute', 'Carga 7 días', v => String(Math.round(v))]]
+    .map(([k, lab, fmt]) => { const pts = gTrend(k, 90); return pts.length >= 3 ? `<h3>${lab}</h3>${lineSVG(pts.map(p => Object.assign(p, {label: k === 'half' ? hms(p.y) : fmt(p.y)})), {aria: lab, h: 150, fmt})}` : ''; }).join('');
+  if (charts) html += `<h2>Tendencia (90 días)</h2><div class="card">${charts}</div>`;
+  if (!hasForma()) html += '<div class="card"><p class="mut">Sin datos de reloj. Si tienes un Garmin, pide que te lo conecten.</p></div>';
+  app().innerHTML = html;
+};
+
 /** Start the data repo's Garmin workflow now (needs a token with Actions: write). */
 async function garminNow() {
   try {
@@ -320,6 +390,9 @@ async function pull() {
     if (shas[p] === tree[p] && R.acts && R.acts[p]) { next.acts[p] = R.acts[p]; continue; }
     next.acts[p] = (await GH.getJSON(p)).data;
   }
+  const kp = `users/${S.cfg.user}/kpis.json`;
+  next.kpis = null;
+  if (tree[kp]) { next.shas[kp] = tree[kp]; next.kpis = shas[kp] === tree[kp] && R.kpis ? R.kpis : (await GH.getJSON(kp)).data; }
   S.remote = next; await DB.set('remote', next);
   // logs of the current user
   const prefix = `users/${S.cfg.user}/logs/`;
@@ -543,6 +616,7 @@ $('#sheet').addEventListener('click', e => { if (e.target.id === 'sheet' || e.ta
 
 /* ------------------------------------------------------------------ views */
 const views = {};
+views.forma = viewForma;
 
 views.hoy = () => {
   const t = today(), mon = monday(t);
@@ -579,6 +653,7 @@ views.hoy = () => {
     <div class="week">${days}</div>
     ${(() => { const r = runStats(mon, addDays(mon, 6)); return r.n || r.other ? `<p class="small" style="margin:10px 0 0">🏃 <b>${km1(r.km)} km</b> corriendo${r.elev >= 50 ? ` · +${r.elev.toLocaleString('es')} m` : ''} · ${hmin(r.min)} de actividad <span class="tiny mut">(reloj)</span></p>` : ''; })()}
     ${wc < goal && parseD(t).getDay() === 0 ? `<p class="note">Domingo y ${wc}/${goal}: un Exprés 20' hoy salva la semana.</p>` : ''}</div>`;
+  html += formaCard();
   html += `<h2>¿Poco tiempo o algo extra?</h2><div class="row wrap">
     <a class="btn" href="#/rutina/expres-20">⚡ Tengo 20'</a>
     ${(S.plan.extras || []).map(id => S.routines[id] ? `<a class="btn" href="#/rutina/${id}">${esc(S.routines[id].name)}</a>` : '').join('')}
@@ -1456,7 +1531,7 @@ views.ajustes = () => {
   const pending = S.ui.pending ?? '…';
   app().innerHTML = `<h1>Ajustes</h1>
     <div class="card"><div class="row between"><div><div class="mut small">Usuario</div><b style="font-size:1.2rem">${esc(S.me.name)}</b></div>${S.users.length > 1 ? '<button class="btn small" id="who">Cambiar</button>' : ''}</div></div>
-    <div class="card"><ul class="list">${tog('sound', 'Pitidos en descansos y sostenes', s.sound)}${tog('voice', 'Voz en el temporizador (Tabata, EMOM…)', s.voice !== false)}${navigator.vibrate ? tog('vibrate', 'Vibración', s.vibrate) : ''}${tog('knee_' + S.user, `Preguntar por la ${painArea()} al terminar`, kneeOn())}</ul></div>
+    ${S.me.foodOnly ? '' : `<div class="card"><ul class="list">${tog('sound', 'Pitidos en descansos y sostenes', s.sound)}${tog('voice', 'Voz en el temporizador (Tabata, EMOM…)', s.voice !== false)}${navigator.vibrate ? tog('vibrate', 'Vibración', s.vibrate) : ''}${tog('knee_' + S.user, `Preguntar por la ${painArea()} al terminar`, kneeOn())}</ul></div>`}
     <h2>Sincronización</h2><div class="card">${synced()
       ? `<p class="small">Repo <b>${esc(S.cfg.repo)}</b> · <span id="syncline">${syncLine()}</span></p><p class="small mut">Cambios pendientes de subir: <span id="pend">${pending}</span></p>
          <div class="row wrap" style="margin-top:8px"><button class="btn" id="sync-now">⟳ Sincronizar ahora</button><button class="btn ghost" id="invite">📱 Añadir otro móvil</button></div>
@@ -1466,7 +1541,7 @@ views.ajustes = () => {
       <p class="small mut">Se sincronizan solas cada 2 horas (de 6 a 23 h).</p><button class="btn" id="garmin-now" style="margin-top:8px">⌚ Sincronizar Garmin ahora</button></div>` : ''}
     <h2>Copia de seguridad</h2><div class="card"><p class="small mut">${S.logs.length} sesiones de ${esc(S.me.name)} en este dispositivo.</p>
       <div class="row wrap" style="margin-top:8px"><button class="btn" id="exp">⬇ Exportar</button><label class="btn ghost">⬆ Importar<input type="file" id="imp" accept="application/json,.json" hidden></label></div></div>
-    <p><a class="btn" href="#/rutinas">Rutinas ›</a></p>
+    ${S.me.foodOnly ? '' : '<p><a class="btn" href="#/rutinas">Rutinas ›</a></p>'}
     <h2>Instalar en el móvil</h2><div class="card small"><p><b>Android (Chrome):</b> menú ⋮ → <i>Añadir a pantalla de inicio</i>.</p><p><b>iPhone (Safari):</b> botón Compartir → <i>Añadir a pantalla de inicio</i>. Ábrela siempre desde el icono.</p></div>
     <h2>Créditos</h2><div class="card small"><p>Exercise data by <a href="https://repdb.co" target="_blank" rel="noopener">RepDB (repdb.co)</a>: textos en español e ilustraciones.</p>
       <p>Ilustraciones adicionales: <a href="https://github.com/bryllim/workout-guide" target="_blank" rel="noopener">Workout Guide</a> de Bryl Lim, basadas en Everkinetic, bajo <a href="https://creativecommons.org/licenses/by-sa/4.0/" target="_blank" rel="noopener">CC BY-SA 4.0</a>.</p>
@@ -1511,8 +1586,12 @@ function render() {
   if (!S.cfg && name !== 'inicio') { location.hash = '#/inicio'; return; }
   if (!['sesion', 'fin', 'inicio', 'timer', 'video'].includes(name)) document.body.classList.remove('in-session');
   if (name !== 'video' && name !== 'timer' && 'speechSynthesis' in window) try { speechSynthesis.cancel(); } catch (e) {}
-  const tab = {hoy: 'hoy', rutina: 'hoy', semana: 'semana', rutinas: 'semana', editar: 'semana', historial: 'historial', log: 'historial', act: 'historial', ex: 'historial', catalogo: 'catalogo', cat: 'catalogo', ajustes: 'ajustes', comida: 'comida', plato: 'comida'}[name];
+  const tab = {hoy: 'hoy', rutina: 'hoy', semana: 'semana', rutinas: 'semana', editar: 'semana', historial: 'historial', log: 'historial', act: 'historial', forma: 'hoy', ex: 'historial', catalogo: 'catalogo', cat: 'catalogo', ajustes: 'ajustes', comida: 'comida', plato: 'comida'}[name];
   const ft = $('#tab-comida'); if (ft) ft.hidden = !(S.me && S.me.food);
+  // "foodOnly": true (users.json) = someone who only tracks food: Comida and Ajustes, nothing about training
+  const fo = !!(S.me && S.me.food && S.me.foodOnly);
+  document.querySelectorAll('#tabs a').forEach(a => { if (a.dataset.tab !== 'comida') a.hidden = fo && a.dataset.tab !== 'ajustes'; });
+  if (fo && !['comida', 'plato', 'ajustes', 'inicio'].includes(name)) { location.hash = '#/comida'; return; }
   document.querySelectorAll('#tabs a').forEach(a => a.classList.toggle('on', a.dataset.tab === tab));
   app().onclick = null; app().onchange = null; app().oninput = null; $('#sheet').onclick = null;
   (views[name] || views.hoy)(arg && decodeURIComponent(arg));
