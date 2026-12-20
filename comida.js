@@ -13,8 +13,8 @@ const FOOD = (() => {
   const SLOT = Object.fromEntries(SLOTS);
   const MACROS = [['protein', 'Proteína', 'g'], ['carbs', 'Hidratos', 'g'], ['fat', 'Grasa', 'g'], ['satFat', 'Grasa saturada', 'g', 'satFatMax'], ['fiber', 'Fibra', 'g']];
   const MODELS = [
-    ['claude-opus-5-5', 'Opus 5.5 · el más fino (~3 cént./foto)'],
     ['claude-sonnet-5-5', 'Sonnet 5.5 · equilibrado (~1,5 cént./foto)'],
+    ['claude-opus-5-5', 'Opus 5.5 · el más fino (~3 cént./foto)'],
     ['claude-haiku-5-5', 'Haiku 5.5 · muy barato (~0,1 cént./foto)'],
   ];
   const PRICE = {'claude-opus-5-5': [4, 20], 'claude-sonnet-5-5': [2, 10], 'claude-haiku-5-5': [0.1, 0.5], 'claude-opus-5': [5, 25], 'claude-opus-4-8': [5, 25], 'claude-sonnet-5': [2, 10]};
@@ -38,7 +38,11 @@ const FOOD = (() => {
     return C;
   }
   const save = () => DB.set('food_' + CU, C);
-  const cfg = async () => Object.assign({model: 'claude-opus-5-5', auto: true, usd: 0, n: 0}, await DB.get('foodcfg') || {});
+  const cfg = async () => Object.assign({model: 'claude-sonnet-5-5', auto: true, usd: 0, n: 0}, await DB.get('foodcfg') || {});
+  // Daily spend cap: profile.json "aiDailyMax" (USD, set in the repo, not editable in the app). Counted per phone.
+  const dailyMax = () => +profile().aiDailyMax || 0;
+  const spentToday = c => (c.day && c.day.date === today()) ? c.day.usd : 0;
+  const callCost = model => { const p = PRICE[model] || [4, 20]; return (3000 * p[0] + 1200 * p[1]) / 1e6; };   // typical photo estimate
   const profile = () => (C && C.profile) || {dayTypes: DEFAULT_TYPES, weekly: {}, supplements: [], quick: [], micros: {}};
 
   /* ---------------------------------------------------------------- day maths */
@@ -142,6 +146,9 @@ Write "title" (max 6 words), item names and "comment" in Spanish (Spain), addres
   async function analyze(m) {
     const c = await cfg();
     if (!c.key) throw new Error('Falta la API key (⚙ en Comida)');
+    const max = dailyMax();
+    if (max && spentToday(c) + callCost(c.model) > max)
+      throw new Error(`Límite de ${max.toFixed(2)} $ al día alcanzado: queda pendiente para mañana`);
     const content = [];
     const b64 = m.photo ? await photoB64(m) : null;
     if (m.photo && !b64) throw new Error('No encuentro la foto');
@@ -166,7 +173,8 @@ Write "title" (max 6 words), item names and "comment" in Spanish (Spain), addres
         r.status === 429 || r.status === 529 ? 'La API está saturada: prueba en un rato' : `API ${r.status}${msg ? ': ' + msg.slice(0, 120) : ''}`);
     }
     const u = j.usage || {}, p = PRICE[j.model] || PRICE[c.model] || [4, 20];
-    c.usd = (c.usd || 0) + ((u.input_tokens || 0) + (u.cache_creation_input_tokens || 0) * 1.25 + (u.cache_read_input_tokens || 0) * 0.1) * p[0] / 1e6 + (u.output_tokens || 0) * p[1] / 1e6;
+    const cost = ((u.input_tokens || 0) + (u.cache_creation_input_tokens || 0) * 1.25 + (u.cache_read_input_tokens || 0) * 0.1) * p[0] / 1e6 + (u.output_tokens || 0) * p[1] / 1e6;
+    c.usd = (c.usd || 0) + cost; c.day = {date: today(), usd: spentToday(c) + cost};
     c.n = (c.n || 0) + 1; await DB.set('foodcfg', c);
     if (j.stop_reason === 'refusal') throw new Error('Claude no ha querido analizar esta foto');
     if (j.stop_reason === 'max_tokens') throw new Error('Respuesta cortada: vuelve a intentarlo');
@@ -476,7 +484,7 @@ Write "title" (max 6 words), item names and "comment" in Spanish (Spain), addres
       <label class="small mut">API key</label><input type="password" id="fk" class="sel" style="width:100%" autocomplete="off" placeholder="sk-ant-api03-…" value="${esc(c.key || '')}">
       <label class="small mut" style="display:block;margin-top:10px">Modelo</label><select id="fm" class="sel" style="width:100%">${MODELS.map(([k, l]) => `<option value="${k}" ${k === c.model ? 'selected' : ''}>${l}</option>`).join('')}</select>
       <label class="row" style="gap:8px;margin-top:12px"><input type="checkbox" id="fa" ${c.auto ? 'checked' : ''}><span class="small">Estimar en cuanto guardo la foto</span></label>
-      <p class="small" style="margin-top:12px">Gastado desde este móvil: <b>~${(c.usd || 0).toFixed(2)} $</b> en ${c.n || 0} estimaciones.</p>
+      <p class="small" style="margin-top:12px">Gastado desde este móvil: <b>~${(c.usd || 0).toFixed(2)} $</b> en ${c.n || 0} estimaciones.${dailyMax() ? `<br>Hoy: <b>${spentToday(c).toFixed(2)} / ${dailyMax().toFixed(2)} $</b> (límite diario; lo que pase de ahí queda pendiente).` : ''}</p>
       <button class="btn primary big" id="fksave">Guardar</button>
       <p class="tiny mut">La clave se guarda solo en este móvil (no se sube al repo) y solo se envía a api.anthropic.com. Créala en console.anthropic.com → API keys, y si se pierde el móvil, bórrala allí.</p>`);
     $('#fksave').onclick = async () => {

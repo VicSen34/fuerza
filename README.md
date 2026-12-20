@@ -8,7 +8,9 @@ The interface is in Spanish and the exercise names are in English.
 
 **Comida** (v0.6, only for users with `"food": true`): photograph a meal and get a rough estimate of calories, macros
 and micronutrients against a target that depends on the day's training. The estimate comes from the Claude API on the
-phone (your own API key, stored only on the device), or later from Claude in a chat session. Photos are kept 60 days.
+phone (your own API key, stored only on the device; Sonnet 5.5 by default, selectable in ⚙), or later from Claude in a chat
+session. Photos are kept 60 days. `"aiDailyMax"` in a user's `food/profile.json` caps the in-app spend per day (USD,
+counted per phone); above it, meals stay pending until the next day.
 
 **Garmin** (v0.7): runs, trail, ski and the rest of the watch's activities, synced 3 times a day by the data repo, appear
 in Hoy, Semana and Historial (km per week, D+, pace, HR zones), and Comida shows the calories the watch says the day burned.
