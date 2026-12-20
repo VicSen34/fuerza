@@ -4,7 +4,7 @@
  */
 'use strict';
 
-const VERSION = '0.6.0';
+const VERSION = '0.7.0';
 const $ = (s, el = document) => el.querySelector(s);
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const pad = n => String(n).padStart(2, '0');
@@ -91,6 +91,7 @@ function derive() {
   S.plan = Object.assign({}, S.bundled.plan, up ? {weekly: up.weekly || {}, dates: up.dates || {}} : {},
     {goalPerWeek: me.goalPerWeek || S.bundled.plan.goalPerWeek || 2, extras: me.extras || S.bundled.plan.extras || []});
   S.logs = S.allLogs.filter(l => (l.user || S.user) === S.user).sort((a, b) => (a.start || '').localeCompare(b.start || ''));
+  deriveActs();
 }
 // pain check after a session: users.json "painCheck": "rodilla" | "espalda" | … (old "kneeCheck": true = rodilla)
 const painArea = () => (S.me && (S.me.painCheck || (S.me.kneeCheck ? 'rodilla' : null))) || 'rodilla';
@@ -105,6 +106,83 @@ function watchCard(g) {
     ${named.length ? `<p class="tiny mut">El reloj contó ${named.length} series con ejercicio.</p>` : (g.sets || []).length <= 1 ? '<p class="tiny mut">El reloj no separó series: si cargas el entreno en el fénix, contará cada serie.</p>' : ''}</div>`;
 }
 const painTxt = l => { const v = l.pain ?? l.knee; return v != null ? ` · ${l.painArea || 'rodilla'} ${v}/10` : ''; };
+
+/* ------------------------------------------------------------------ Garmin activities (runs, trail, ski…)
+ * users/<id>/activities/YYYY-MM.json, written every 2 h by the data repo's GitHub Action (tools/garmin_sync.py):
+ * {"activities": {"<id>": {id, date, start, sport, name, durationMin, km, elevGain, paceSec, avgHR, calories, …}},
+ *  "days": {"YYYY-MM-DD": {kcal, activeKcal, steps, restingHR}}}
+ * A strength activity already merged into a log (log.garmin.activityId) or logged in the app the same morning is
+ * not shown twice: it gets _log.
+ */
+const SPORT = {run: ['🏃', 'Carrera'], trail: ['⛰️', 'Trail'], ski: ['⛷️', 'Esquí'], hike: ['🥾', 'Montaña'], walk: ['🚶', 'Caminata'],
+  bike: ['🚴', 'Bici'], strength: ['💪', 'Fuerza (reloj)'], swim: ['🏊', 'Natación'], cardio: ['❤️', 'Cardio'], mobility: ['🧘', 'Movilidad'], other: ['⌚', 'Actividad']};
+const sportOf = a => SPORT[a.sport] || SPORT.other;
+const isRun = a => a.sport === 'run' || a.sport === 'trail';
+const km1 = v => (Math.round(v * 10) / 10).toLocaleString('es');
+const hmin = m => { m = Math.round(m || 0); return m >= 60 ? `${Math.floor(m / 60)} h ${pad(m % 60)}'` : `${m}'`; };
+const paceTxt = a => a.paceSec && isRun(a) ? `${mmss(a.paceSec)}/km` : a.kmh ? `${km1(a.kmh)} km/h` : '';
+function actLine(a) {
+  return [a.km ? `${km1(a.km)} km` : '', hmin(a.durationMin), paceTxt(a), a.elevGain >= 30 ? `+${a.elevGain} m` : '', a.avgHR ? `❤ ${a.avgHR}` : '']
+    .filter(Boolean).join(' · ');
+}
+function deriveActs() {
+  const R = S.remote || {}, me = `users/${S.user}/activities/`;
+  const acts = [], days = {};
+  Object.entries(R.acts || {}).forEach(([p, f]) => { if (!p.startsWith(me) || !f) return;
+    Object.values(f.activities || {}).forEach(a => acts.push(Object.assign({}, a)));
+    Object.assign(days, f.days || {}); });
+  acts.sort((a, b) => (a.start || '').localeCompare(b.start || ''));
+  const merged = new Set(S.logs.map(l => l.garmin && l.garmin.activityId).filter(Boolean).map(String));
+  const t = s => s ? new Date(s).getTime() : NaN;   // log.start is UTC ISO; a.start is the watch's local time (no zone = local)
+  acts.forEach(a => { if (a.sport !== 'strength') return;
+    if (merged.has(String(a.id))) { a._log = true; return; }
+    const ta = t(a.start); // local time of the watch vs the log's ISO start: same day and within 2 h counts as the same session
+    a._log = S.logs.some(l => l.date === a.date && (!l.start || isNaN(ta) || Math.abs(t(l.start) - ta) < 2 * 3600e3)); });
+  S.acts = acts; S.gdays = days;
+}
+const actsOn = date => (S.acts || []).filter(a => a.date === date && !a._log);
+const actsIn = (from, to) => (S.acts || []).filter(a => a.date >= from && a.date <= to && !a._log);
+function runStats(from, to) {
+  const rs = actsIn(from, to).filter(isRun), all = actsIn(from, to).filter(a => a.sport !== 'strength');
+  return {n: rs.length, km: rs.reduce((s, a) => s + (a.km || 0), 0), elev: all.reduce((s, a) => s + (a.elevGain || 0), 0),
+    min: all.reduce((s, a) => s + (a.durationMin || 0), 0), kcal: all.reduce((s, a) => s + (a.calories || 0), 0), other: all.length - rs.length};
+}
+function actCard(a) {
+  const [ic, lab] = sportOf(a);
+  return `<a class="card li act" href="#/act/${a.id}" style="text-decoration:none;color:inherit;display:flex;gap:12px;align-items:center"><span style="font-size:1.8rem">${ic}</span>
+    <div class="grow"><b>${esc(a.name || lab)}</b><div class="mut small">${esc(actLine(a))}</div></div><span class="mut">›</span></a>`;
+}
+function actRow(a) {
+  const [ic, lab] = sportOf(a);
+  return `<li><a class="li" href="#/act/${a.id}"><span style="font-size:1.4rem;width:28px;text-align:center">${ic}</span><div class="grow"><b>${esc(a.name || lab)}</b><div class="mut small">${esc(short(a.date))} · ${esc(actLine(a))}</div></div>›</a></li>`;
+}
+/** km per week (bars), for the running card in Historial. */
+function kmBars(weeks) {
+  const W = 360, H = 140, L = 8, R = 8, T = 18, B = 22, n = weeks.length, bw = (W - L - R) / n;
+  const hi = Math.max(10, ...weeks.map(w => w.km));
+  const Y = v => T + (hi - v) / hi * (H - T - B);
+  return `<svg viewBox="0 0 ${W} ${H}" class="chart" role="img" aria-label="Kilómetros por semana">
+    ${weeks.map((w, i) => `<rect x="${L + i * bw + 3}" y="${Y(w.km)}" width="${bw - 6}" height="${Math.max(0, H - B - Y(w.km))}" rx="4" style="fill:var(--acc);opacity:${i === n - 1 ? .55 : 1}"><title>Semana del ${esc(short(w.m))}: ${km1(w.km)} km</title></rect>
+      ${w.km ? `<text x="${L + i * bw + bw / 2}" y="${Y(w.km) - 3}" text-anchor="middle" style="fill:var(--ink);font-size:11px">${Math.round(w.km)}</text>` : ''}
+      ${(n - 1 - i) % 3 === 0 ? `<text x="${L + i * bw + bw / 2}" y="${H - 8}" text-anchor="middle" style="fill:var(--mut);font-size:11px">${parseD(w.m).getDate()}/${parseD(w.m).getMonth() + 1}</text>` : ''}`).join('')}
+  </svg>`;
+}
+/** One line for Comida: what the watch says the day burned, and the day's activities. */
+function garminDayHTML(date) {
+  const d = (S.gdays || {})[date], acts = actsOn(date).concat((S.acts || []).filter(a => a.date === date && a._log));
+  if (!d && !acts.length) return '';
+  const burn = d && d.kcal ? `⌚ Gasto${d.partial ? ' hasta ahora' : ''}: <b>${d.kcal.toLocaleString('es')} kcal</b>${d.activeKcal ? ` (${d.activeKcal.toLocaleString('es')} activas)` : ''}${d.steps ? ` · ${d.steps.toLocaleString('es')} pasos` : ''}` : '';
+  const list = acts.map(a => `${sportOf(a)[0]} ${esc(a.km ? km1(a.km) + ' km' : hmin(a.durationMin))}`).join(' · ');
+  return `<p class="small mut" style="margin:6px 0">${burn}${burn && list ? '<br>' : ''}${list}</p>`;
+}
+/** Start the data repo's Garmin workflow now (needs a token with Actions: write). */
+async function garminNow() {
+  try {
+    const r = await GH.api('actions/workflows/garmin.yml/dispatches', {method: 'POST', body: JSON.stringify({ref: S.cfg.branch || 'main'})});
+    if (r.status === 204) { toast('Garmin: sincronizando… en 1-2 minutos aparece'); setTimeout(() => sync(), 100000); return; }
+    toast(r.status === 403 || r.status === 404 ? 'El token de este móvil no puede lanzar Actions: se sincroniza solo cada 2 h' : `GitHub respondió ${r.status}`);
+  } catch (e) { toast('Sin conexión'); }
+}
 
 /* ------------------------------------------------------------------ sync with the private GitHub data repo
  * Offline first: every change is applied locally and queued in kv "outbox"; sync() = flush outbox, then pull.
@@ -235,6 +313,13 @@ async function pull() {
     if (p === 'users.json') next.users = data; else if (p === 'routines.json') next.routines = data || {routines: []};
     else next.plans[p.split('/')[1]] = data || {weekly: {}, dates: {}};
   }
+  // Garmin activities of the current user (monthly files; only the changed ones are downloaded)
+  next.acts = {};
+  for (const p of Object.keys(tree).filter(x => x.startsWith(`users/${S.cfg.user}/activities/`) && x.endsWith('.json'))) {
+    next.shas[p] = tree[p];
+    if (shas[p] === tree[p] && R.acts && R.acts[p]) { next.acts[p] = R.acts[p]; continue; }
+    next.acts[p] = (await GH.getJSON(p)).data;
+  }
   S.remote = next; await DB.set('remote', next);
   // logs of the current user
   const prefix = `users/${S.cfg.user}/logs/`;
@@ -274,7 +359,7 @@ function plannedFor(date) {
 }
 const logsOn = date => S.logs.filter(l => l.date === date);
 const isMain = l => !(S.plan.extras || []).includes(l.routineId);
-function weekCount(mon) { const end = addDays(mon, 6); return S.logs.filter(l => l.date >= mon && l.date <= end && isMain(l)).length; }
+function weekCount(mon) { const end = addDays(mon, 6); return S.logs.filter(l => l.date >= mon && l.date <= end && isMain(l)).length + actsIn(mon, end).filter(a => a.sport === 'strength').length; }
 
 /* ------------------------------------------------------------------ session engine */
 function tempoSum(t) { if (!t) return 0; return t.split('-').reduce((a, b) => a + (+b || 0), 0); }
@@ -466,8 +551,9 @@ views.hoy = () => {
   // last 10 weeks
   const weeks = []; for (let i = 9; i >= 0; i--) { const m = addDays(mon, -7 * i); weeks.push({m, n: weekCount(m)}); }
   const streak = (() => { let n = 0; for (let i = weeks.length - 2; i >= 0 && weeks[i].n >= goal; i--) n++; return n + (wc >= goal ? 1 : 0); })();
-  const days = [...Array(7)].map((_, i) => { const d = addDays(mon, i); const p = plannedFor(d); const dn = logsOn(d).length > 0;
-    return `<div class="d ${dn ? 'done' : p ? 'plan' : ''} ${d === t ? 'today' : ''}"><b>${dn ? '✓' : p ? (S.routines[p.routine] ? esc(S.routines[p.routine].short || '•') : '·') : ''}</b>${DAYS[parseD(d).getDay()]}</div>`; }).join('');
+  const days = [...Array(7)].map((_, i) => { const d = addDays(mon, i); const p = plannedFor(d); const ac = actsOn(d); const dn = logsOn(d).length > 0 || ac.some(a => a.sport === 'strength');
+    const ic = ac.filter(a => a.sport !== 'strength').map(a => sportOf(a)[0]).slice(0, 2).join('');
+    return `<div class="d ${dn ? 'done' : p ? 'plan' : ''} ${d === t ? 'today' : ''}"><b>${dn ? '✓' : p ? (S.routines[p.routine] ? esc(S.routines[p.routine].short || '•') : '·') : ''}</b>${DAYS[parseD(d).getDay()]}${ic ? `<span class="ic">${ic}</span>` : ''}</div>`; }).join('');
 
   let html = `<p class="mut small">${esc(nice(t))}</p><h1>Hoy${S.users.length > 1 ? ` · ${esc(S.me.name)}` : ''}</h1><div id="syncline" class="tiny mut">${syncLine()}</div>`;
   if (S.cur) {
@@ -479,6 +565,7 @@ views.hoy = () => {
     html += done.map(l => `<div class="card"><div class="row between"><h3>✓ ${esc(l.name)}</h3><span style="font-size:1.6rem">${l.feel != null ? FEELS[l.feel][0] : ''}</span></div>
       <p class="mut small">${l.durationMin} min · ${l.sets.filter(x => !x.skipped).length} series${l.prs && l.prs.length ? ` · <span class="pr">🏆 ${l.prs.length} récord${l.prs.length > 1 ? 's' : ''}</span>` : ''}</p></div>`).join('');
   }
+  html += actsOn(t).map(actCard).join('');
   if (plan && S.routines[plan.routine] && !done.some(l => l.routineId === plan.routine) && !(S.cur && S.cur.routineId === plan.routine)) {
     const r = S.routines[plan.routine];
     html += routineCard(r, plan.note, true);
@@ -490,6 +577,7 @@ views.hoy = () => {
     <div style="text-align:right"><div class="mut small">${streak ? `🔥 ${streak} semana${streak > 1 ? 's' : ''} seguidas` : 'Racha: empieza esta semana'}</div>
     <div class="streak" title="Últimas 10 semanas">${weeks.map(w => `<i class="${w.n >= goal ? 'ok' : ''}" style="height:${8 + Math.min(w.n, 3) * 6}px"></i>`).join('')}</div></div></div>
     <div class="week">${days}</div>
+    ${(() => { const r = runStats(mon, addDays(mon, 6)); return r.n || r.other ? `<p class="small" style="margin:10px 0 0">🏃 <b>${km1(r.km)} km</b> corriendo${r.elev >= 50 ? ` · +${r.elev.toLocaleString('es')} m` : ''} · ${hmin(r.min)} de actividad <span class="tiny mut">(reloj)</span></p>` : ''; })()}
     ${wc < goal && parseD(t).getDay() === 0 ? `<p class="note">Domingo y ${wc}/${goal}: un Exprés 20' hoy salva la semana.</p>` : ''}</div>`;
   html += `<h2>¿Poco tiempo o algo extra?</h2><div class="row wrap">
     <a class="btn" href="#/rutina/expres-20">⚡ Tengo 20'</a>
@@ -1030,9 +1118,9 @@ function exPoint(exId, sets, date, useKg) {
 }
 const exUnit = id => { const e = S.ex[id] || {}; return e.measure === 'time' ? 'segundos (mejor serie)' : e.load ? 'kg de la mejor serie (× reps)' : 'reps de la mejor serie'; };
 function monthStats(key) {
-  const ls = S.logs.filter(l => l.date.slice(0, 7) === key);
+  const ls = S.logs.filter(l => l.date.slice(0, 7) === key), run = runStats(key + '-01', key + '-31');
   const sets = ls.flatMap(l => l.sets.filter(x => !x.skipped));
-  return {n: ls.filter(isMain).length, min: ls.reduce((a, l) => a + (l.durationMin || 0), 0), sets: sets.length,
+  return {run, n: ls.filter(isMain).length + actsIn(key + '-01', key + '-31').filter(a => a.sport === 'strength').length, min: ls.reduce((a, l) => a + (l.durationMin || 0), 0), sets: sets.length,
     tut: Math.round(ls.reduce((a, l) => a + (l.tutSec || 0), 0) / 60), kcal: Math.round(ls.reduce((a, l) => a + ((l.garmin || {}).calories || 0), 0)), kg: Math.round(sets.reduce((a, x) => a + (x.kg || 0) * (x.reps || 0) * (x.side ? 2 : 1), 0))};
 }
 
@@ -1040,7 +1128,7 @@ views.historial = (sub) => {
   const tab = sub === 'ejercicios' ? 'ex' : sub === 'sesiones' ? 'ses' : 'pro';
   const goal = S.plan.goalPerWeek || 2;
   let html = `<h1>Historial</h1><div class="filters">${[['pro', 'Progreso', '#/historial'], ['ses', 'Sesiones', '#/historial/sesiones'], ['ex', 'Por ejercicio', '#/historial/ejercicios']].map(([k, t, h]) => `<button class="${tab === k ? 'on' : ''}" data-go="${h}">${t}</button>`).join('')}</div>`;
-  if (!S.logs.length) html += `<div class="card"><p>Aún no hay sesiones. La primera, desde <a href="#/hoy">Hoy</a>. Aquí verás tus semanas, tus récords y cómo suben tus ejercicios.</p></div>`;
+  if (!S.logs.length && !(S.acts || []).length) html += `<div class="card"><p>Aún no hay sesiones. La primera, desde <a href="#/hoy">Hoy</a>. Aquí verás tus semanas, tus récords y cómo suben tus ejercicios.</p></div>`;
   else if (tab === 'pro') {
     const t = today(), mon = monday(t);
     const weeks = []; for (let i = 11; i >= 0; i--) { const m = addDays(mon, -7 * i); weeks.push({m, n: weekCount(m)}); }
@@ -1050,14 +1138,26 @@ views.historial = (sub) => {
         <div class="grow"><div class="big-num">${weeks[weeks.length - 1].n}<span class="mut" style="font-size:1rem">/${goal}</span></div><div class="mut small">esta semana</div></div>
         <div class="grow"><div class="big-num">${Math.round(avg4 * 10) / 10}</div><div class="mut small">media 4 semanas</div></div>
         <div class="grow"><div class="big-num">${streak}</div><div class="mut small">semanas seguidas ≥${goal}</div></div></div>
-      <h3 style="margin-top:14px">Sesiones por semana</h3>${weekBars(weeks, goal)}</div>`;
+      <h3 style="margin-top:14px">Sesiones de fuerza por semana</h3>${weekBars(weeks, goal)}</div>`;
+    if ((S.acts || []).some(a => a.sport !== 'strength')) {
+      const rw = weeks.map(w => Object.assign({m: w.m}, runStats(w.m, addDays(w.m, 6))));
+      const now = rw[rw.length - 1], avg = rw.slice(-5, -1).reduce((a, w) => a + w.km, 0) / 4;
+      const last = (S.acts || []).filter(a => a.sport !== 'strength').slice(-1)[0];
+      html += `<h2>Correr y montaña</h2><div class="card"><div class="row between" style="text-align:center">
+          <div class="grow"><div class="big-num">${km1(now.km)}</div><div class="mut small">km esta semana</div></div>
+          <div class="grow"><div class="big-num">${km1(avg)}</div><div class="mut small">media 4 semanas</div></div>
+          <div class="grow"><div class="big-num">${now.elev.toLocaleString('es')}</div><div class="mut small">m de desnivel +</div></div></div>
+        <h3 style="margin-top:14px">Km por semana</h3>${kmBars(rw)}
+        ${last ? `<p class="tiny mut">Última: ${esc(short(last.date))}, ${esc(last.name || sportOf(last)[1])}. <a href="#/historial/sesiones">Ver todas ›</a></p>` : ''}</div>`;
+    }
     // month vs month
     const mk = d => d.slice(0, 7), cur = mk(t);
     const keyAgo = n => { const d = parseD(t); d.setDate(1); d.setMonth(d.getMonth() - n); return fmtD(d).slice(0, 7); };
     const cols = [[keyAgo(3), 'hace 3 meses'], [keyAgo(1), 'mes pasado'], [cur, 'este mes']].map(([k, lab]) => ({k, lab: `${MONTHS[+k.slice(5) - 1]} · ${lab}`, st: monthStats(k)}));
     const row = (lab, f) => `<tr><td>${lab}</td>${cols.map((c, i) => `<td style="text-align:right;${i === 2 ? 'font-weight:700' : ''}">${f(c.st)}</td>`).join('')}</tr>`;
     html += `<h2>Mes a mes</h2><div class="card"><table><tr><th></th>${cols.map(c => `<th style="text-align:right">${esc(c.lab)}</th>`).join('')}</tr>
-      ${row('Sesiones', x => x.n)}${row('Minutos', x => x.min)}${row('Series', x => x.sets)}${row('Min. en tensión', x => x.tut)}${row('Kg movidos', x => x.kg ? x.kg.toLocaleString('es') : '—')}${cols.some(c => c.st.kcal) ? row('Kcal (reloj)', x => x.kcal || '—') : ''}</table>
+      ${row('Sesiones', x => x.n)}${row('Minutos', x => x.min)}${row('Series', x => x.sets)}${row('Min. en tensión', x => x.tut)}${row('Kg movidos', x => x.kg ? x.kg.toLocaleString('es') : '—')}${cols.some(c => c.st.kcal) ? row('Kcal fuerza (reloj)', x => x.kcal || '—') : ''}
+      ${cols.some(c => c.st.run.n || c.st.run.other) ? row('Km corriendo', x => x.run.km ? km1(x.run.km) : '—') + row('Desnivel + (m)', x => x.run.elev ? x.run.elev.toLocaleString('es') : '—') + row('Horas de cardio', x => x.run.min ? hmin(x.run.min) : '—') : ''}</table>
       <p class="tiny mut">El mes en curso va sumando hasta fin de mes.</p></div>`;
     // key exercises: most frequent in the last 90 days, first vs last
     const since = addDays(t, -90), cnt = {};
@@ -1083,10 +1183,11 @@ views.historial = (sub) => {
     if (pain.length >= 2) html += `<h2>${esc(cap(pain[pain.length - 1].painArea || 'rodilla'))} después de entrenar</h2><div class="card">${lineSVG(pain.map(l => ({x: l.date, y: l.pain ?? l.knee, label: String(l.pain ?? l.knee)})), {zero: true, aria: 'Dolor 0-10', h: 150})}<p class="tiny mut">0 = nada, 10 = mucho. Hasta 3 es aceptable si no va a más.</p></div>`;
   } else if (tab === 'ses') {
     const byWeek = {};
-    [...S.logs].reverse().forEach(l => (byWeek[monday(l.date)] = byWeek[monday(l.date)] || []).push(l));
-    for (const [m, ls] of Object.entries(byWeek)) {
-      const n = ls.filter(isMain).length;
-      html += `<h2>Semana del ${esc(short(m))} <span class="chip ${n >= goal ? 'acc' : ''}">${n}/${goal}</span></h2><div class="card"><ul class="list">${ls.map(l =>
+    [...S.logs.map(l => ({k: l.start || l.date, l})), ...(S.acts || []).filter(a => !a._log).map(a => ({k: a.start ? new Date(a.start).toISOString() : a.date, a, date: a.date}))]
+      .sort((x, y) => y.k.localeCompare(x.k)).forEach(x => { const m = monday(x.l ? x.l.date : x.date); (byWeek[m] = byWeek[m] || []).push(x); });
+    for (const m of Object.keys(byWeek).sort().reverse()) {
+      const ls = byWeek[m], n = weekCount(m), r = runStats(m, addDays(m, 6));
+      html += `<h2>Semana del ${esc(short(m))} <span class="chip ${n >= goal ? 'acc' : ''}">💪 ${n}/${goal}</span>${r.n ? `<span class="chip">🏃 ${km1(r.km)} km</span>` : ''}</h2><div class="card"><ul class="list">${ls.map(({l, a}) => a ? actRow(a) :
         `<li><a class="li" href="#/log/${encodeURIComponent(l.id)}"><div class="grow"><b>${esc(l.name)}</b><div class="mut small">${esc(short(l.date))} · ${l.durationMin} min · ${l.sets.filter(x => !x.skipped).length} series${painTxt(l)}${watchTxt(l)}${l.prs && l.prs.length ? ' · <span class="pr">🏆</span>' : ''}</div></div><span style="font-size:1.4rem">${l.feel != null ? FEELS[l.feel][0] : ''}</span></a></li>`).join('')}</ul></div>`;
     }
   } else {
@@ -1112,6 +1213,22 @@ views.log = (id) => {
     ${watchCard(l.garmin)}
     <button class="btn ghost" id="del" style="color:var(--clay)">Borrar esta sesión</button>`;
   $('#del').onclick = async () => { if (!confirm('¿Borrar esta sesión del historial?')) return; const l = S.allLogs.find(x => x.id === id); await DB.delLog(id); S.allLogs = S.allLogs.filter(x => x.id !== id); derive(); if (synced() && l) { await enqueue({t: 'dellog', path: logPath(Object.assign({}, l, {user: l.user || S.user}))}); sync(); } go('#/historial'); };
+};
+
+views.act = (id) => {
+  const a = (S.acts || []).find(x => String(x.id) === String(id)); if (!a) return go('#/historial/sesiones');
+  const [ic, lab] = sportOf(a);
+  const stat = (v, l) => v ? `<div class="grow" style="min-width:30%;margin:6px 0"><div class="big-num" style="font-size:1.5rem">${v}</div><div class="mut small">${l}</div></div>` : '';
+  const zmax = Math.max(1, ...(a.zones || [])), ZC = ['#9AA39C', '#4D8FCC', '#2E6E4E', '#D99A2B', '#C0492B'];
+  app().innerHTML = `<a href="javascript:history.back()" class="small">‹ Volver</a><h1>${ic} ${esc(a.name || lab)}</h1>
+    <p class="mut">${esc(nice(a.date))}${a.start ? ' · ' + esc(a.start.slice(11, 16)) : ''} · ${esc(lab)}${a.location ? ' · ' + esc(a.location) : ''}</p>
+    <div class="card"><div class="row wrap" style="text-align:center">
+      ${stat(a.km ? km1(a.km) : '', 'km')}${stat(hmin(a.durationMin), 'tiempo')}${stat(paceTxt(a), isRun(a) ? 'ritmo medio' : 'velocidad')}
+      ${stat(a.elevGain ? '+' + a.elevGain.toLocaleString('es') : '', 'm de desnivel')}${stat(a.avgHR ? `${a.avgHR}<span class="mut" style="font-size:.9rem">/${a.maxHR || '–'}</span>` : '', 'FC media / máx')}${stat(a.calories ? a.calories.toLocaleString('es') : '', 'kcal')}</div></div>
+    ${a.aerobicTE != null || a.load ? `<div class="card"><h3>Efecto del entreno</h3><p class="small">${a.aerobicTE != null ? `Aeróbico <b>${a.aerobicTE}</b>` : ''}${a.anaerobicTE != null ? ` · anaeróbico <b>${a.anaerobicTE}</b>` : ''}${a.load ? ` · carga <b>${Math.round(a.load)}</b>` : ''}${a.vo2max ? ` · VO2max <b>${a.vo2max}</b>` : ''}${a.cadence ? ` · cadencia ${a.cadence} ppm` : ''}</p></div>` : ''}
+    ${a.zones ? `<div class="card"><h3>Tiempo en zonas de FC</h3>${a.zones.map((z, i) => `<div class="row" style="gap:8px;margin:4px 0"><span class="small mut" style="width:22px">Z${i + 1}</span><div class="grow" style="background:var(--line);border-radius:6px;height:14px"><div style="width:${z / zmax * 100}%;background:${ZC[i]};height:14px;border-radius:6px"></div></div><span class="small" style="width:44px;text-align:right">${hmin(z)}</span></div>`).join('')}</div>` : ''}
+    ${a.note ? `<div class="note">${esc(a.note)}</div>` : ''}
+    <p><a class="btn ghost" href="https://connect.garmin.com/modern/activity/${encodeURIComponent(a.id)}" target="_blank" rel="noopener">Abrir en Garmin Connect ↗</a></p>`;
 };
 
 views.ex = (id) => {
@@ -1220,7 +1337,7 @@ views.semana = () => {
       const d = addDays(mon, i), p = plannedFor(d), r = p && S.routines[p.routine], dn = logsOn(d);
       const own = d in (S.plan.dates || {});
       html += `<li data-day="${d}" style="cursor:pointer;${d < t ? 'opacity:.6' : ''}"><div style="width:62px" class="${d === t ? '' : 'mut'} small"><b>${esc(DAYS[parseD(d).getDay()])} ${parseD(d).getDate()}</b></div>
-        <div class="grow">${dn.length ? dn.map(l => `<span class="chip acc">✓ ${esc(l.name)}</span>`).join('') : ''}${r && !dn.some(l => l.routineId === r.id) ? `<b>${esc(r.name)}</b>` : !dn.length ? '<span class="mut">—</span>' : ''}
+        <div class="grow">${dn.length ? dn.map(l => `<span class="chip acc">✓ ${esc(l.name)}</span>`).join('') : ''}${actsOn(d).map(a => `<span class="chip">${sportOf(a)[0]} ${esc(a.km ? km1(a.km) + ' km' : hmin(a.durationMin))}</span>`).join('')}${r && !dn.some(l => l.routineId === r.id) ? `<b>${esc(r.name)}</b>` : !dn.length && !actsOn(d).length ? '<span class="mut">—</span>' : ''}
         ${p && p.note ? `<div class="tiny mut">📝 ${esc(p.note)}</div>` : ''}${own ? '' : r ? '<div class="tiny mut">de la plantilla semanal</div>' : ''}</div><span class="mut">›</span></li>`;
     }
     html += `</ul></div>`;
@@ -1345,6 +1462,8 @@ views.ajustes = () => {
          <div class="row wrap" style="margin-top:8px"><button class="btn" id="sync-now">⟳ Sincronizar ahora</button><button class="btn ghost" id="invite">📱 Añadir otro móvil</button></div>
          <button class="btn ghost small" id="disc" style="margin-top:10px">Desconectar este dispositivo</button>`
       : `<p class="small mut">${S.cfg && S.cfg.local ? 'Usando la app sin sincronizar: el historial solo está en este dispositivo.' : ''}</p><a class="btn primary" href="#/inicio" id="connect">Conectar con el repo de datos</a>`}</div>
+    ${synced() && (S.acts || []).length ? `<h2>Garmin</h2><div class="card"><p class="small">${(S.acts || []).length} actividades del reloj · última: ${esc(short(S.acts[S.acts.length - 1].date))}.</p>
+      <p class="small mut">Se sincronizan solas cada 2 horas (de 6 a 23 h).</p><button class="btn" id="garmin-now" style="margin-top:8px">⌚ Sincronizar Garmin ahora</button></div>` : ''}
     <h2>Copia de seguridad</h2><div class="card"><p class="small mut">${S.logs.length} sesiones de ${esc(S.me.name)} en este dispositivo.</p>
       <div class="row wrap" style="margin-top:8px"><button class="btn" id="exp">⬇ Exportar</button><label class="btn ghost">⬆ Importar<input type="file" id="imp" accept="application/json,.json" hidden></label></div></div>
     <p><a class="btn" href="#/rutinas">Rutinas ›</a></p>
@@ -1367,6 +1486,7 @@ views.ajustes = () => {
   const on = (id, f) => { const el = $('#' + id); if (el) el.onclick = f; };
   on('who', () => openSheet(`<h2 style="margin-top:0">¿Quién eres?</h2>${S.users.map(u => `<button class="btn big ${u.id === S.user ? 'primary' : ''}" style="margin-bottom:8px" data-who="${esc(u.id)}">${esc(u.name)}</button>`).join('')}`));
   on('sync-now', () => sync().then(() => views.ajustes()));
+  on('garmin-now', garminNow);
   on('invite', () => openSheet(`<h2 style="margin-top:0">Añadir otro móvil</h2><p class="small">Elige para quién es. Copia el código y envíaselo por un canal privado. En el otro móvil: abre la app → <i>Con código de dispositivo</i>.</p>
       ${S.users.map(u => `<button class="btn big" style="margin-bottom:8px" data-code="${esc(u.id)}">Código para ${esc(u.name)}</button>`).join('')}
       <p class="tiny mut">El código lleva dentro el token: quien lo tenga puede leer y escribir vuestros datos de fuerza. Si se pierde un móvil, revoca el token en GitHub.</p>`));
@@ -1391,7 +1511,7 @@ function render() {
   if (!S.cfg && name !== 'inicio') { location.hash = '#/inicio'; return; }
   if (!['sesion', 'fin', 'inicio', 'timer', 'video'].includes(name)) document.body.classList.remove('in-session');
   if (name !== 'video' && name !== 'timer' && 'speechSynthesis' in window) try { speechSynthesis.cancel(); } catch (e) {}
-  const tab = {hoy: 'hoy', rutina: 'hoy', semana: 'semana', rutinas: 'semana', editar: 'semana', historial: 'historial', log: 'historial', ex: 'historial', catalogo: 'catalogo', cat: 'catalogo', ajustes: 'ajustes', comida: 'comida', plato: 'comida'}[name];
+  const tab = {hoy: 'hoy', rutina: 'hoy', semana: 'semana', rutinas: 'semana', editar: 'semana', historial: 'historial', log: 'historial', act: 'historial', ex: 'historial', catalogo: 'catalogo', cat: 'catalogo', ajustes: 'ajustes', comida: 'comida', plato: 'comida'}[name];
   const ft = $('#tab-comida'); if (ft) ft.hidden = !(S.me && S.me.food);
   document.querySelectorAll('#tabs a').forEach(a => a.classList.toggle('on', a.dataset.tab === tab));
   app().onclick = null; app().onchange = null; app().oninput = null; $('#sheet').onclick = null;

@@ -47,6 +47,13 @@ const FOOD = (() => {
     const k = o.type || (P.weekly || {})[parseD(date).getDay()] || 'rest';
     return Object.assign({key: k}, (P.dayTypes || DEFAULT_TYPES)[k] || Object.values(P.dayTypes || DEFAULT_TYPES)[0]);
   }
+  // the watch saw a long run / mountain / ski day but the day type is lighter: suggest the "long" targets
+  function longHint(date, T) {
+    const P = profile();
+    if (T.key === 'long' || !(P.dayTypes || DEFAULT_TYPES).long || (C.days[date] || {}).type || typeof actsOn !== 'function') return '';
+    const big = actsOn(date).some(a => (['run', 'trail'].includes(a.sport) && a.durationMin >= 90) || (['ski', 'hike', 'bike'].includes(a.sport) && a.durationMin >= 120));
+    return big ? `<p class="small" style="margin:4px 0"><a href="#" data-f="type">⌚ Hoy el reloj ve un día largo: ¿cambiar a ${esc((P.dayTypes || DEFAULT_TYPES).long.label)}?</a></p>` : '';
+  }
   const mealsOn = date => Object.values(C.meals).filter(m => m.date === date).sort((a, b) => (a.time || '').localeCompare(b.time || ''));
   // daily supplements count unless unticked ("off"); "optional": true ones (e.g. psyllium) only when ticked ("on")
   const taken = (s, d) => s.optional ? (d.on || []).includes(s.id) : !(d.off || []).includes(s.id);
@@ -321,6 +328,7 @@ Write "title" (max 6 words), item names and "comment" in Spanish (Spain), addres
         <div class="row"><a class="btn small ghost" href="#/comida/${addDays(date, -1)}" aria-label="Día anterior">‹</a>${isToday ? '' : `<a class="btn small ghost" href="#/comida">Hoy</a>`}<a class="btn small ghost" href="#/comida/${addDays(date, 1)}" aria-label="Día siguiente">›</a><button class="btn small ghost" data-f="cfg" aria-label="Ajustes de comida">⚙</button></div></div>
       <div id="syncline" class="tiny mut">${syncLine()}</div>
       <button class="chip acc" data-f="type" style="border:0;font-size:.9rem">${T.icon || ''} ${esc(T.label)} · ${T.kcal} kcal ▾</button>
+      ${typeof garminDayHTML === 'function' ? garminDayHTML(date) : ''}${longHint(date, T)}
       <div class="card"><div class="row between"><div><div class="mut small">Calorías</div><div class="big-num">${r0(t.kcal)}<span class="mut" style="font-size:1rem"> / ${T.kcal}</span></div></div>
         <div style="text-align:right" class="small">${t.kcal <= T.kcal ? `Quedan <b>${r0(T.kcal - t.kcal)}</b> kcal` : `<span class="fwarn">+${r0(t.kcal - T.kcal)} kcal</span>`}${t.pending ? `<div class="tiny mut">+ ${t.pending} sin estimar</div>` : ''}</div></div>
         ${bar(t.kcal, T.kcal, kOver)}
@@ -370,7 +378,7 @@ Write "title" (max 6 words), item names and "comment" in Spanish (Spain), addres
       if (f === 'gal') { ev.preventDefault(); $('#fgal').click(); }
       if (f === 'txt') addSheet(date, null);
       if (f === 'quick') quickSheet(date);
-      if (f === 'type') typeSheet(date);
+      if (f === 'type') { ev.preventDefault(); typeSheet(date); }
       if (f === 'cfg') cfgSheet();
       if (f === 'pending') { a.disabled = true; a.textContent = 'Estimando…'; await analyzePending(); }
     };

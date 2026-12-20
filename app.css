@@ -82,6 +82,7 @@ body.in-session #tabs{display:none}
 .week .d.plan b{outline:2px dashed var(--acc);outline-offset:-2px;color:var(--acc)}
 .week .d.done b{background:var(--acc);color:var(--acc-ink)}
 .week .d.today{color:var(--ink);font-weight:700}
+.week .d .ic{display:block;font-size:.78rem;line-height:1.2;margin-top:1px}
 .streak{display:flex;gap:4px;align-items:flex-end;height:28px}
 .streak i{width:14px;border-radius:4px;background:var(--chip)}
 .streak i.ok{background:var(--acc)}

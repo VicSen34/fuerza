@@ -7,6 +7,9 @@ The interface is in Spanish and the exercise names are in English.
 and micronutrients against a target that depends on the day's training. The estimate comes from the Claude API on the
 phone (your own API key, stored only on the device), or later from Claude in a chat session. Photos are kept 60 days.
 
+**Garmin** (v0.7): runs, trail, ski and the rest of the watch's activities, synced every 2 hours by the data repo, appear
+in Hoy, Semana and Historial (km per week, D+, pace, HR zones), and Comida shows the calories the watch says the day burned.
+
 Open it in Chrome on Android, then use "Añadir a pantalla de inicio" to install it. Workout logs stay on the device, in IndexedDB.
 
 ## Credits
