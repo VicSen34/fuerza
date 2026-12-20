@@ -1,10 +1,10 @@
-/* Fuerza — strength sessions for a runner. Vanilla JS, offline-first PWA.
+/* Salve ("Sana Anima, Longa Vita Est"; formerly Fuerza): strength, running, food and recovery. Vanilla JS, offline-first PWA.
  * Data:   data/exercises.json, data/routines.json, data/plan.json (authored, deployed with the app)
- * Logs:   IndexedDB "fuerza" (store "logs"), current session + settings in store "kv".
+ * Logs:   IndexedDB "fuerza" (name kept from the old app name so phones keep their data; store "logs"), current session + settings in store "kv".
  */
 'use strict';
 
-const VERSION = '0.8.0';
+const VERSION = '1.0.0';
 const $ = (s, el = document) => el.querySelector(s);
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const pad = n => String(n).padStart(2, '0');
@@ -108,7 +108,7 @@ function watchCard(g) {
 const painTxt = l => { const v = l.pain ?? l.knee; return v != null ? ` · ${l.painArea || 'rodilla'} ${v}/10` : ''; };
 
 /* ------------------------------------------------------------------ Garmin activities (runs, trail, ski…)
- * users/<id>/activities/YYYY-MM.json, written every 2 h by the data repo's GitHub Action (tools/garmin_sync.py):
+ * users/<id>/activities/YYYY-MM.json, written 3 times a day (9, 15, 21 h CET) by the data repo's GitHub Action (tools/garmin_sync.py):
  * {"activities": {"<id>": {id, date, start, sport, name, durationMin, km, elevGain, paceSec, avgHR, calories, …}},
  *  "days": {"YYYY-MM-DD": {kcal, activeKcal, steps, restingHR}}}
  * A strength activity already merged into a log (log.garmin.activityId) or logged in the app the same morning is
@@ -202,21 +202,91 @@ function raceLine(r) {
   const vs = pred && tgt ? (pred <= tgt ? ` <span class="pr">✓ ya en objetivo</span>` : ` <span class="mut">· te faltan ${mmss(pred - tgt)}</span>`) : '';
   return `🏁 <b>${esc(r.name)}</b>: ${n === 0 ? '¡hoy!' : n === 1 ? 'mañana' : `en ${n} días`}${pred ? `<br><span class="small">Predicción del reloj <b>${hms(pred)}</b>${tgt ? ` · objetivo ${esc(r.target)}` : ''}${vs}</span>` : r.target ? ` · objetivo ${esc(r.target)}` : ''}`;
 }
+/* Readiness ("disposición para entrenar"): computed by tools/garmin_sync.py from overnight HRV, resting HR, sleep,
+ * Body Battery and load against the person's own baseline -> days[date].ready = {score, level, parts, why}. */
+const READY = {alta: ['acc', 'Buen día para calidad: series, umbral o la fuerza pesada.'], normal: ['', 'Entrena según el plan, sin buscar marcas.'],
+  baja: ['warn', 'Mejor rodaje suave en Z1-Z2 o movilidad. Si toca fuerza, la versión exprés.'], 'muy baja': ['warn', 'Hoy suma más recuperar: descanso o paseo.']};
+const READY_PART = {hrv: 'VFC nocturna', sleep: 'Sueño', rhr: 'FC en reposo', bb: 'Body Battery', load: 'Carga'};
+const readyToday = () => ((S.gdays || {})[today()] || {}).ready || null;
+function readyHTML(r, big) {
+  if (!r) return '';
+  const [cls, tip] = READY[r.level] || ['', ''];
+  return `<div class="row" style="gap:12px;align-items:center"><div class="ready ${cls}" style="${big ? 'width:74px;height:74px;font-size:1.7rem' : ''}">${r.score}</div>
+    <div class="grow"><b>Disposición ${esc(r.level)}</b><div class="small">${esc(tip)}</div>${(r.why || []).length ? `<div class="tiny mut">${r.why.map(esc).join(' · ')}</div>` : ''}</div></div>`;
+}
+/** Linear fit y = a + b·x over [{x: date, y}] -> value on `date`. */
+function project(pts, date) {
+  const X = p => (parseD(p) - parseD(pts[0].x)) / 864e5, n = pts.length;
+  const mx = pts.reduce((s, p) => s + X(p.x), 0) / n, my = pts.reduce((s, p) => s + p.y, 0) / n;
+  const b = pts.reduce((s, p) => s + (X(p.x) - mx) * (p.y - my), 0) / (pts.reduce((s, p) => s + (X(p.x) - mx) ** 2, 0) || 1);
+  return my + b * (X(date) - mx);
+}
+/** "Lo que Garmin Connect no te dice": energy balance, km ramp, intensity split, race projection, long run, D+. */
+async function insightsHTML() {
+  const t = today(), mon = monday(t), out = [];
+  // energy balance: what Comida says he ate vs what the watch says he burned, last 7 finished days with both
+  if (S.me && S.me.food && typeof FOOD !== 'undefined' && FOOD.eaten) {
+    const ds = [...Array(14)].map((_, i) => addDays(t, -1 - i));
+    const ate = await FOOD.eaten(ds);
+    const both = ate.filter(x => x.n >= 2 && !x.pending && (S.gdays[x.date] || {}).kcal && !(S.gdays[x.date] || {}).partial).slice(0, 7);
+    if (both.length >= 3) {
+      const inK = both.reduce((s, x) => s + x.kcal, 0) / both.length, outK = both.reduce((s, x) => s + S.gdays[x.date].kcal, 0) / both.length, bal = inK - outK;
+      out.push(`<h3>⚖️ Balance energético</h3><p class="small">Últimos ${both.length} días con comidas y reloj: comes <b>${Math.round(inK).toLocaleString('es')}</b> y gastas <b>${Math.round(outK).toLocaleString('es')}</b> kcal/día →
+        <b class="${bal > 150 ? 'fwarn' : ''}">${bal > 0 ? '+' : ''}${Math.round(bal)} kcal/día</b>, unos <b>${km1(bal * 7 / 7700)} kg/semana</b>.</p>
+        <p class="tiny mut">El gasto del reloj suele pasarse un 10 %. Si el peso no baja con −300 kcal/día aquí, el reloj sobreestima.</p>`);
+    }
+  }
+  // km ramp and D+ (durability for the mountain race)
+  const wk = [0, 1, 2, 3, 4].map(i => runStats(addDays(mon, -7 * i), addDays(mon, -7 * i + 6)));
+  const base = (wk[1].km + wk[2].km + wk[3].km + wk[4].km) / 4;
+  if (base > 5) {
+    const last = wk[1], ramp = Math.round((last.km / base - 1) * 100);
+    out.push(`<h3>📈 Progresión de volumen</h3><p class="small">Semana pasada <b>${km1(last.km)} km</b> y <b>+${last.elev.toLocaleString('es')} m</b>; media de 4 semanas ${km1(base)} km (${ramp >= 0 ? '+' : ''}${ramp} %).
+      ${ramp > 15 ? ' <span class="fwarn">Sube más de un 10-15 %: es como se cargan las rodillas.</span>' : ramp < -30 ? ' Semana de descarga.' : ' Progresión sana.'}
+      Esta semana llevas ${km1(wk[0].km)} km.</p>`);
+  }
+  // intensity distribution (HR zones of runs, last 28 days)
+  const z = [0, 0, 0, 0, 0]; actsIn(addDays(t, -27), t).filter(isRun).forEach(a => (a.zones || []).forEach((m, i) => z[i] += m || 0));
+  const zt = z.reduce((a, b) => a + b, 0);
+  if (zt > 60) {
+    const easy = Math.round((z[0] + z[1]) / zt * 100), mid = Math.round(z[2] / zt * 100), hard = 100 - easy - mid;
+    out.push(`<h3>🎚️ Intensidad (28 días)</h3><div class="zbar"><i style="width:${easy}%;background:#4D8FCC"></i><i style="width:${mid}%;background:#D99A2B"></i><i style="width:${hard}%;background:#C0492B"></i></div>
+      <p class="small">Suave Z1-2 <b>${easy} %</b> · Z3 <b>${mid} %</b> · Z4-5 <b>${hard} %</b>. ${easy < 70 ? 'Demasiado en zona media: rueda más lento los días suaves para llegar al ~80 % suave.' : 'Buen reparto 80/20.'}</p>`);
+  }
+  // longest run in 4 weeks
+  const lr = actsIn(addDays(t, -27), t).filter(isRun).sort((a, b) => (b.km || 0) - (a.km || 0))[0];
+  if (lr && lr.km) out.push(`<h3>🏃 Tirada más larga (4 semanas)</h3><p class="small"><b>${km1(lr.km)} km</b>, ${hmin(lr.durationMin)}${lr.elevGain ? `, +${lr.elevGain} m` : ''} · ${esc(short(lr.date))}</p>`);
+  // race projection: trend of the half-marathon prediction to race day
+  const r = ((S.me && S.me.races) || []).filter(x => x.date >= t && x.dist === 'half').sort((a, b) => a.date.localeCompare(b.date))[0];
+  const hp = gTrend('half', 56);
+  if (r && hp.length >= 8 && daysTo(hp[hp.length - 1].x) > -3 && (parseD(hp[hp.length - 1].x) - parseD(hp[0].x)) / 864e5 >= 21) {
+    const proj = project(hp, r.date), tgt = toSec(r.target);
+    out.push(`<h3>🎯 Proyección ${esc(r.name)}</h3><p class="small">Si sigues la tendencia de las últimas 8 semanas, el ${esc(short(r.date))} el reloj predeciría <b>${hms(proj)}</b>${tgt ? ` (objetivo ${esc(r.target)}: ${proj <= tgt ? '<span class="pr">llegas</span>' : `te faltarían ${mmss(proj - tgt)}`})` : ''}.</p>`);
+  }
+  return out.length ? `<h2>Lo que Garmin Connect no te dice</h2><div class="card">${out.join('')}</div>` : '';
+}
 /** Compact card for Hoy: last night, Body Battery, resting HR, VO2max, training status, next race. */
 function formaCard() {
   if (!hasForma()) return '';
   const K = S.kpis || {}, d = lastDay(['sleepH', 'sleepScore', 'bbHigh', 'restingHR']) || {}, st = statusOf(K.status);
   const tile = (v, l) => v != null && v !== '' ? `<div class="grow" style="text-align:center"><div style="font-size:1.25rem;font-weight:700">${v}</div><div class="tiny mut">${l}</div></div>` : '';
-  const tiles = [tile(d.sleepH != null ? `${km1(d.sleepH)} h` : null, `sueño${d.sleepScore ? ' · ' + d.sleepScore : ''}`), tile(d.readiness ?? null, 'disposición'), tile(d.bbHigh ?? null, 'Body Battery'),
+  const tiles = [tile(d.sleepH != null ? `${km1(d.sleepH)} h` : null, `sueño${d.sleepScore ? ' · ' + d.sleepScore : ''}`), tile(d.bbHigh ?? null, 'Body Battery'),
     tile(d.restingHR ?? null, 'FC reposo'), tile(K.vo2max ? km1(K.vo2max) : null, 'VO2max')].filter(Boolean).slice(0, 4).join('');
   const r = nextRace();
   return `<a class="card" href="#/forma" style="display:block;text-decoration:none;color:inherit"><div class="row between"><h3 style="margin:0">Forma</h3><span class="small">${st ? `<span class="chip ${st[1]}">${esc(st[0])}</span>` : ''}<span class="mut">›</span></span></div>
+    ${readyToday() ? `<div style="margin-top:10px">${readyHTML(readyToday())}</div>` : ''}
     ${tiles ? `<div class="row" style="margin-top:10px">${tiles}</div>` : ''}
     ${r ? `<p class="small" style="margin:10px 0 0">${raceLine(r)}</p>` : ''}</a>`;
 }
-function viewForma() {
+async function viewForma() {
   const K = S.kpis || {}, st = statusOf(K.status), d = lastDay(['sleepH', 'sleepScore', 'bbHigh', 'restingHR']) || {};
   let html = `<a href="#/hoy" class="small">‹ Hoy</a><h1>Forma</h1>${K.updated ? `<p class="tiny mut">Garmin, actualizado ${esc(short(K.updated.slice(0, 10)))} ${esc(K.updated.slice(11, 16))}</p>` : ''}`;
+  const rd = readyToday();
+  const rpts = Object.entries(S.gdays || {}).filter(([dd, v]) => dd >= addDays(today(), -30) && v.ready).sort().map(([dd, v]) => ({x: dd, y: v.ready.score, label: String(v.ready.score)}));
+  if (rd || rpts.length) html += `<h2>Disposición para entrenar</h2><div class="card">${rd ? readyHTML(rd, true) : '<p class="small mut">La de hoy se calcula cuando el reloj sincroniza el sueño (9 h).</p>'}
+    ${rd ? `<div style="margin-top:10px">${Object.entries(rd.parts || {}).map(([k, v]) => `<div class="row" style="gap:8px;margin:3px 0"><span class="small" style="width:104px">${READY_PART[k] || k}</span><div class="grow" style="background:var(--line);border-radius:6px;height:10px"><div style="width:${v}%;background:${v >= 70 ? 'var(--acc)' : v >= 45 ? '#D99A2B' : '#C0492B'};height:10px;border-radius:6px"></div></div><span class="small" style="width:28px;text-align:right">${v}</span></div>`).join('')}</div>` : ''}
+    ${rpts.length >= 3 ? lineSVG(rpts, {aria: 'Disposición 30 días', h: 140, zero: true}) : ''}
+    <p class="tiny mut">Estimación propia con tu VFC nocturna y tu FC en reposo frente a tu media, el sueño, el Body Battery y la carga. El fénix 6 no la calcula.</p></div>`;
   const races = ((S.me && S.me.races) || []).filter(r => r.date >= today());
   if (races.length) html += `<div class="card">${races.map(r => `<p style="margin:6px 0">${raceLine(r)}</p>`).join('')}</div>`;
   if (K.race) html += `<h2>Predicción de carrera</h2><div class="card"><table>${['5k', '10k', 'half', 'marathon'].map(k => [k, RACE[k]]).map(([k, [lab, f]]) => K.race[f] ? `<tr><td>${lab}</td><td style="text-align:right"><b>${hms(K.race[f])}</b></td><td class="small mut" style="text-align:right">${mmss(K.race[f] / {half: 21.0975, marathon: 42.195, '10k': 10, '5k': 5}[k])}/km</td></tr>` : '').join('')}</table></div>`;
@@ -240,6 +310,7 @@ function viewForma() {
   const charts = [['half', 'Predicción media maratón', v => hms(v).replace(/:\d\d$/, '')], ['vo2max', 'VO2max', v => km1(v)], ['restingHR', 'FC en reposo (ppm)', v => String(Math.round(v))],
     ['sleepH', 'Horas de sueño', v => km1(v)], ['hrv', 'VFC nocturna (ms)', v => String(Math.round(v))], ['bbHigh', 'Body Battery máximo', v => String(Math.round(v))], ['acute', 'Carga 7 días', v => String(Math.round(v))]]
     .map(([k, lab, fmt]) => { const pts = gTrend(k, 90); return pts.length >= 3 ? `<h3>${lab}</h3>${lineSVG(pts.map(p => Object.assign(p, {label: k === 'half' ? hms(p.y) : fmt(p.y)})), {aria: lab, h: 150, fmt})}` : ''; }).join('');
+  if (hasForma()) html += await insightsHTML();
   if (charts) html += `<h2>Tendencia (90 días)</h2><div class="card">${charts}</div>`;
   if (!hasForma()) html += '<div class="card"><p class="mut">Sin datos de reloj. Si tienes un Garmin, pide que te lo conecten.</p></div>';
   app().innerHTML = html;
@@ -250,7 +321,7 @@ async function garminNow() {
   try {
     const r = await GH.api('actions/workflows/garmin.yml/dispatches', {method: 'POST', body: JSON.stringify({ref: S.cfg.branch || 'main'})});
     if (r.status === 204) { toast('Garmin: sincronizando… en 1-2 minutos aparece'); setTimeout(() => sync(), 100000); return; }
-    toast(r.status === 403 || r.status === 404 ? 'El token de este móvil no puede lanzar Actions: se sincroniza solo cada 2 h' : `GitHub respondió ${r.status}`);
+    toast(r.status === 403 || r.status === 404 ? 'El token de este móvil no puede lanzar Actions: se sincroniza solo a las 9, 15 y 21 h' : `GitHub respondió ${r.status}`);
   } catch (e) { toast('Sin conexión'); }
 }
 
@@ -1363,7 +1434,7 @@ views.inicio = () => {
       S.cfg.user = b.dataset.u; await DB.set('cfg', S.cfg); S.ui.setup = null; derive(); go('#/hoy'); sync(); };
     return;
   }
-  app().innerHTML = `<h1>Fuerza</h1><p class="mut">Conecta la app con vuestros datos para tener tu plan y que el historial se guarde también en el PC.</p>
+  app().innerHTML = `<h1>Salve</h1><p class="mut small" style="margin-top:-6px"><i>Sana Anima, Longa Vita Est</i></p><p class="mut">Conecta la app con vuestros datos para tener tu plan y que el historial se guarde también en el PC.</p>
     <div class="card"><h3>Con código de dispositivo</h3><p class="small mut">Si alguien ya tiene la app conectada: Ajustes → <i>Añadir otro móvil</i> te da un código que empieza por FZ1.</p>
       <textarea id="code" rows="3" placeholder="FZ1.…" autocapitalize="off" autocomplete="off" spellcheck="false"></textarea>
       <button class="btn primary big" style="margin-top:10px" id="go-code">Conectar</button></div>
@@ -1538,14 +1609,14 @@ views.ajustes = () => {
          <button class="btn ghost small" id="disc" style="margin-top:10px">Desconectar este dispositivo</button>`
       : `<p class="small mut">${S.cfg && S.cfg.local ? 'Usando la app sin sincronizar: el historial solo está en este dispositivo.' : ''}</p><a class="btn primary" href="#/inicio" id="connect">Conectar con el repo de datos</a>`}</div>
     ${synced() && (S.acts || []).length ? `<h2>Garmin</h2><div class="card"><p class="small">${(S.acts || []).length} actividades del reloj · última: ${esc(short(S.acts[S.acts.length - 1].date))}.</p>
-      <p class="small mut">Se sincronizan solas cada 2 horas (de 6 a 23 h).</p><button class="btn" id="garmin-now" style="margin-top:8px">⌚ Sincronizar Garmin ahora</button></div>` : ''}
+      <p class="small mut">Se sincronizan solas a las 9, 15 y 21 h.</p><button class="btn" id="garmin-now" style="margin-top:8px">⌚ Sincronizar Garmin ahora</button></div>` : ''}
     <h2>Copia de seguridad</h2><div class="card"><p class="small mut">${S.logs.length} sesiones de ${esc(S.me.name)} en este dispositivo.</p>
       <div class="row wrap" style="margin-top:8px"><button class="btn" id="exp">⬇ Exportar</button><label class="btn ghost">⬆ Importar<input type="file" id="imp" accept="application/json,.json" hidden></label></div></div>
     ${S.me.foodOnly ? '' : '<p><a class="btn" href="#/rutinas">Rutinas ›</a></p>'}
     <h2>Instalar en el móvil</h2><div class="card small"><p><b>Android (Chrome):</b> menú ⋮ → <i>Añadir a pantalla de inicio</i>.</p><p><b>iPhone (Safari):</b> botón Compartir → <i>Añadir a pantalla de inicio</i>. Ábrela siempre desde el icono.</p></div>
     <h2>Créditos</h2><div class="card small"><p>Exercise data by <a href="https://repdb.co" target="_blank" rel="noopener">RepDB (repdb.co)</a>: textos en español e ilustraciones.</p>
       <p>Ilustraciones adicionales: <a href="https://github.com/bryllim/workout-guide" target="_blank" rel="noopener">Workout Guide</a> de Bryl Lim, basadas en Everkinetic, bajo <a href="https://creativecommons.org/licenses/by-sa/4.0/" target="_blank" rel="noopener">CC BY-SA 4.0</a>.</p>
-      <p class="mut">Fuerza v${VERSION}</p></div>`;
+      <p class="mut">Salve v${VERSION} · <i>Sana Anima, Longa Vita Est</i></p></div>`;
   DB.get('outbox').then(o => { S.ui.pending = (o || []).length; const p = $('#pend'); if (p) p.textContent = S.ui.pending; });
   app().onchange = async ev => {
     const c = ev.target.closest('[data-set]');
@@ -1568,7 +1639,7 @@ views.ajustes = () => {
   on('disc', async () => { if (!confirm('¿Desconectar? Lo que ya esté sincronizado sigue en GitHub; este dispositivo deja de sincronizar.')) return; S.cfg = null; await DB.del('cfg'); await DB.del('outbox'); go('#/inicio'); });
   on('exp', () => {
     const blob = new Blob([JSON.stringify({app: 'fuerza', version: VERSION, user: S.user, exportedAt: new Date().toISOString(), logs: S.logs.map(stripLog)}, null, 1)], {type: 'application/json'});
-    const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = `fuerza-${S.user}-${today()}.json`; a.click(); setTimeout(() => URL.revokeObjectURL(a.href), 2000);
+    const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = `salve-${S.user}-${today()}.json`; a.click(); setTimeout(() => URL.revokeObjectURL(a.href), 2000);
   });
 };
 document.addEventListener('click', async ev => {

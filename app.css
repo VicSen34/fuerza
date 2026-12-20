@@ -176,3 +176,8 @@ img.fthumb:not(.ok){opacity:.35}
 .fmac span{font-size:.68rem;color:var(--mut)}
 details.card summary{cursor:pointer;list-style:none}
 details.card summary::-webkit-details-marker{display:none}
+.ready{flex:none;width:52px;height:52px;border-radius:50%;display:flex;align-items:center;justify-content:center;font-weight:800;font-size:1.25rem;background:var(--chip);color:var(--ink)}
+.ready.acc{background:var(--acc);color:var(--acc-ink)}
+.ready.warn{background:var(--warn-soft);color:var(--warn-ink)}
+.zbar{display:flex;height:14px;border-radius:7px;overflow:hidden;margin:6px 0}
+.zbar i{display:block;height:100%}

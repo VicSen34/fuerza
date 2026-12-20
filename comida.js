@@ -1,4 +1,4 @@
-/* Fuerza · Comida: photograph a meal and get a rough estimate of calories, macros and micronutrients.
+/* Salve · Comida: photograph a meal and get a rough estimate of calories, macros and micronutrients.
  * Only shown to users with "food": true in users.json.
  * Data (private repo): users/<id>/food/profile.json   targets per day type, supplements, quick items (written by Claude)
  *                      users/<id>/food/days.json      per-date overrides {"2026-12-13": {"type": "long", "off": [...], "on": ["psyllium"]}}
@@ -223,6 +223,13 @@ Write "title" (max 6 words), item names and "comment" in Spanish (Spain), addres
       for (const p of [mealPath(u, op.id), op.photo ? imgPath(u, op.id) : null].filter(Boolean)) {
         const sha = await shaOf(p); if (sha) await GH.del(p, sha, `app(${u}): borrar ${p.split('/').pop()}`);
       }
+    } else if (op.t === 'fprof') {                    // "Mis datos": patch the top-level keys of profile.json
+      const path = pre(u) + 'profile.json';
+      for (let tries = 0; ; tries++) {
+        const cur = await GH.getJSON(path); const d = Object.assign(cur.data || {}, op.patch);
+        try { c.shas[path] = await GH.put(path, d, cur.sha, `app(${u}): mis datos`); c.profile = d; break; }
+        catch (e) { if ((e.status === 409 || e.status === 422) && tries < 2) continue; throw e; }
+      }
     } else if (op.t === 'fday') {
       const path = pre(u) + 'days.json';
       for (let tries = 0; ; tries++) {
@@ -242,6 +249,7 @@ Write "title" (max 6 words), item names and "comment" in Spanish (Spain), addres
     for (const [k, p] of [['profile', P + 'profile.json'], ['days', P + 'days.json']]) {
       if (!tree[p] || c.shas[p] === tree[p]) continue;
       if (k === 'days' && ob.some(o => o.t === 'fday')) continue;           // keep local changes until they are pushed
+      if (k === 'profile' && ob.some(o => o.t === 'fprof')) continue;
       const {data} = await GH.getJSON(p); c[k] = data || (k === 'days' ? {} : null); c.shas[p] = tree[p];
     }
     const remote = Object.keys(tree).filter(p => p.startsWith(P + 'meals/') && p.endsWith('.json'));
@@ -325,7 +333,7 @@ Write "title" (max 6 words), item names and "comment" in Spanish (Spain), addres
     const allPending = Object.values(C.meals).filter(m => !m.est).length;
     const kOver = t.kcal > T.kcal * 1.1;
     let html = `<div class="row between"><div><p class="mut small" style="margin:0">${esc(nice(date))}</p><h1 style="margin-top:2px">Comida</h1></div>
-        <div class="row"><a class="btn small ghost" href="#/comida/${addDays(date, -1)}" aria-label="Día anterior">‹</a>${isToday ? '' : `<a class="btn small ghost" href="#/comida">Hoy</a>`}<a class="btn small ghost" href="#/comida/${addDays(date, 1)}" aria-label="Día siguiente">›</a><button class="btn small ghost" data-f="cfg" aria-label="Ajustes de comida">⚙</button></div></div>
+        <div class="row"><a class="btn small ghost" href="#/comida/${addDays(date, -1)}" aria-label="Día anterior">‹</a>${isToday ? '' : `<a class="btn small ghost" href="#/comida">Hoy</a>`}<a class="btn small ghost" href="#/comida/${addDays(date, 1)}" aria-label="Día siguiente">›</a>${P.selfEdit ? '<button class="btn small ghost" data-f="me" aria-label="Mis datos y objetivos">👤</button>' : ''}<button class="btn small ghost" data-f="cfg" aria-label="Ajustes de comida">⚙</button></div></div>
       <div id="syncline" class="tiny mut">${syncLine()}</div>
       <button class="chip acc" data-f="type" style="border:0;font-size:.9rem">${T.icon || ''} ${esc(T.label)} · ${T.kcal} kcal ▾</button>
       ${typeof garminDayHTML === 'function' ? garminDayHTML(date) : ''}${longHint(date, T)}
@@ -380,6 +388,7 @@ Write "title" (max 6 words), item names and "comment" in Spanish (Spain), addres
       if (f === 'quick') quickSheet(date);
       if (f === 'type') { ev.preventDefault(); typeSheet(date); }
       if (f === 'cfg') cfgSheet();
+      if (f === 'me') meSheet(date);
       if (f === 'pending') { a.disabled = true; a.textContent = 'Estimando…'; await analyzePending(); }
     };
   }
@@ -418,6 +427,46 @@ Write "title" (max 6 words), item names and "comment" in Spanish (Spain), addres
       const b = ev.target.closest('[data-t]'); if (!b) return;
       const def = (P.weekly || {})[parseD(date).getDay()] || 'rest';
       closeSheet(); await setDay(date, {type: b.dataset.t === def ? null : b.dataset.t}); viewDay(date);
+    };
+  }
+  /* ---------------------------------------------------------------- "Mis datos" (profiles with "selfEdit": true)
+   * Mifflin-St Jeor BMR × 1.35 (daily life) on a normal day, + 4 kcal/kg on a gym day; −15 % to lose fat, +8 % to gain.
+   * Protein 1.8-2.0 g/kg, fat 0.9 g/kg, saturated fat ≤ 10 % of kcal, carbs = the rest. Same maths as the profile
+   * Claude writes, so either can change it. */
+  const GOALS = {perder: ['Perder grasa', 0.85, 2.0, 'lose fat while keeping muscle'], mantener: ['Mantener', 1, 1.8, 'maintain weight and eat better'], ganar: ['Ganar músculo', 1.08, 1.9, 'gain muscle with little fat']};
+  function calcTargets(me) {
+    const g = GOALS[me.goal] || GOALS.mantener, bmr = 10 * me.kg + 6.25 * me.cm - 5 * me.age + (me.sex === 'M' ? -161 : 5);
+    const r50 = v => Math.round(v / 50) * 50, prot = Math.round(me.kg * g[2] / 5) * 5, fat = Math.round(me.kg * 0.9);
+    const day = (kcal, label, icon, tip) => ({label, icon, kcal, protein: prot, carbs: Math.round((kcal - 4 * prot - 9 * fat) / 4), fat, satFatMax: Math.round(kcal * 0.1 / 9), fiber: 30, tip});
+    const weekly = {}; for (let i = 0; i < 7; i++) weekly[i] = (me.gymDays || []).includes(i) ? 'train' : 'rest';
+    return {
+      me, weekly, goal: g[0], updated: today(),
+      dayTypes: {rest: day(r50(bmr * 1.35 * g[1]), 'Día normal', '🍽️', 'Proteína en cada comida y verdura en la mitad del plato.'),
+        train: day(r50((bmr * 1.35 + 4 * me.kg) * g[1]), 'Día de gimnasio', '🏋️', 'Más hidratos alrededor del entreno; 25-40 g de proteína después.')},
+      aiContext: `${me.sex === 'M' ? 'Woman' : 'Man'}, ${me.age}, ${me.cm} cm, ${me.kg} kg. Goes to the gym ${(me.gymDays || []).length} days a week (mostly machines). Goal: ${g[3]}. ${profile().aiBase || ''}`.trim(),
+    };
+  }
+  function meSheet(date) {
+    const P = profile(), me = Object.assign({sex: 'H', age: 35, cm: 175, kg: 75, gymDays: [1, 3, 5], goal: 'mantener'}, P.me || {});
+    const num = (k, lab, step = 1) => `<label class="small" style="flex:1">${lab}<input type="number" inputmode="decimal" step="${step}" class="sel" style="width:100%" id="me-${k}" value="${me[k]}"></label>`;
+    openSheet(`<h2 style="margin-top:0">👤 Mis datos</h2><p class="small mut">Con esto se calculan tus objetivos de calorías y macros. Cámbialos cuando quieras.</p>
+      <div class="row" style="gap:8px">${num('age', 'Edad')}${num('cm', 'Altura (cm)')}${num('kg', 'Peso (kg)', 0.1)}</div>
+      <label class="small mut" style="display:block;margin-top:10px">Sexo</label><div class="row" style="gap:8px">${[['H', 'Hombre'], ['M', 'Mujer']].map(([k, l]) => `<label class="row" style="gap:6px"><input type="radio" name="me-sex" value="${k}" ${me.sex === k ? 'checked' : ''}>${l}</label>`).join('')}</div>
+      <label class="small mut" style="display:block;margin-top:10px">Días de gimnasio</label><div class="row wrap" style="gap:4px">${[1, 2, 3, 4, 5, 6, 0].map(i => `<label class="chip" style="margin:0"><input type="checkbox" data-gd="${i}" ${me.gymDays.includes(i) ? 'checked' : ''}> ${DAYS[i]}</label>`).join('')}</div>
+      <label class="small mut" style="display:block;margin-top:10px">Objetivo</label><select id="me-goal" class="sel" style="width:100%">${Object.entries(GOALS).map(([k, g]) => `<option value="${k}" ${me.goal === k ? 'selected' : ''}>${g[0]}</option>`).join('')}</select>
+      <p class="small" id="me-prev" style="margin-top:12px"></p>
+      <button class="btn primary big" id="me-save">Guardar</button>`);
+    const read = () => ({sex: (document.querySelector('[name=me-sex]:checked') || {}).value || 'H', age: +$('#me-age').value, cm: +$('#me-cm').value, kg: +$('#me-kg').value,
+      gymDays: [...document.querySelectorAll('[data-gd]')].filter(x => x.checked).map(x => +x.dataset.gd), goal: $('#me-goal').value});
+    const ok = m => m.age >= 14 && m.age <= 99 && m.cm >= 120 && m.cm <= 230 && m.kg >= 35 && m.kg <= 250;
+    const prev = () => { const m = read(); if (!ok(m)) { $('#me-prev').textContent = 'Revisa edad, altura y peso.'; return; }
+      const T = calcTargets(m).dayTypes; $('#me-prev').innerHTML = `Día normal <b>${T.rest.kcal} kcal</b> · gimnasio <b>${T.train.kcal} kcal</b> · proteína <b>${T.rest.protein} g</b>`; };
+    $('#sheet').oninput = prev; $('#sheet').onchange = prev; prev();
+    $('#me-save').onclick = async () => {
+      const m = read(); if (!ok(m)) return toast('Revisa edad, altura y peso');
+      const patch = calcTargets(m); C.profile = Object.assign({}, P, patch); await save();
+      if (synced()) { await enqueue({t: 'fprof', user: CU, patch}); sync(); }
+      closeSheet(); toast('Objetivos actualizados'); viewDay(date);
     };
   }
   async function cfgSheet() {
@@ -494,7 +543,9 @@ Write "title" (max 6 words), item names and "comment" in Spanish (Spain), addres
     if (name === 'comida') viewDay(arg && decodeURIComponent(arg)); else if (name === 'plato') viewMeal(decodeURIComponent(arg));
   }
 
-  return {enabled, flushOp, pull, viewDay, viewMeal, reset: () => { C = null; CU = null; }};
+  /** kcal eaten per date (for the energy balance in Forma): [{date, kcal, n, pending}] */
+  async function eaten(dates) { await cache(); return dates.map(d => { const t = totals(d); return {date: d, kcal: t.kcal, n: t.n, pending: t.pending}; }); }
+  return {enabled, flushOp, pull, viewDay, viewMeal, eaten, reset: () => { C = null; CU = null; }};
 })();
 
 views.comida = arg => { FOOD.viewDay(arg); };
