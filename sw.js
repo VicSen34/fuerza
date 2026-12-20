@@ -1,5 +1,5 @@
 // Salve service worker: works offline. Data JSON = network first; images = cache first.
-const CACHE = 'salve-v2';
+const CACHE = 'salve-v3';
 const SHELL = ['./', 'index.html', 'app.css', 'app.js', 'comida.js', 'manifest.webmanifest', 'icons/icon-192.png', 'icons/icon-512.png', 'icons/apple-touch-icon.png',
   'data/exercises.json', 'data/routines.json', 'data/plan.json'];
 
