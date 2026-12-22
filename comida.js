@@ -12,12 +12,18 @@ const FOOD = (() => {
   const SLOTS = [['desayuno', 'Desayuno'], ['media', 'Media mañana'], ['comida', 'Comida'], ['merienda', 'Merienda'], ['cena', 'Cena'], ['snack', 'Snack'], ['otro', 'Otro']];
   const SLOT = Object.fromEntries(SLOTS);
   const MACROS = [['protein', 'Proteína', 'g'], ['carbs', 'Hidratos', 'g'], ['fat', 'Grasa', 'g'], ['satFat', 'Grasa saturada', 'g', 'satFatMax'], ['fiber', 'Fibra', 'g']];
-  const MODELS = [
-    ['claude-sonnet-5-5', 'Sonnet 5.5 · equilibrado (~1,5 cént./foto)'],
-    ['claude-opus-5-5', 'Opus 5.5 · el más fino (~3 cént./foto)'],
-    ['claude-haiku-5-5', 'Haiku 5.5 · muy barato (~0,1 cént./foto)'],
-  ];
-  const PRICE = {'claude-opus-5-5': [4, 20], 'claude-sonnet-5-5': [2, 10], 'claude-haiku-5-5': [0.1, 0.5], 'claude-opus-5': [5, 25], 'claude-opus-4-8': [5, 25], 'claude-sonnet-5': [2, 10]};
+  // The person picks a family; the app always uses its newest model (latestModels). `known` = newest first, used when the
+  // list of models can't be read or the newest one refuses the request. `price` = USD per million tokens [in, out].
+  const FAMILIES = {
+    sonnet: {label: 'equilibrado (~1,5 cént./foto)', known: ['claude-sonnet-5-6', 'claude-sonnet-5-5'], price: [2, 10]},
+    opus: {label: 'el más fino (~3 cént./foto)', known: ['claude-opus-5-6', 'claude-opus-5-5'], price: [4, 20]},
+    haiku: {label: 'muy barato (~0,1 cént./foto)', known: ['claude-haiku-5-5'], price: [0.1, 0.5]},
+  };
+  const PRICE = {'claude-opus-5': [5, 25], 'claude-opus-4-8': [5, 25]};      // models that don't cost the same as their family
+  const familyOf = id => Object.keys(FAMILIES).find(f => String(id).includes(f)) || 'sonnet';
+  const priceOf = id => PRICE[id] || FAMILIES[familyOf(id)].price;
+  /** 'claude-sonnet-5-6' (or with a -YYYYMMDD date) -> 5.06, to compare versions; 0 if it isn't a plain model id. */
+  const versionOf = id => { const m = /^claude-(?:sonnet|opus|haiku)-(\d{1,2})(?:-(\d{1,2}))?(?:-\d{8})?$/.exec(id); return m ? +m[1] + (+m[2] || 0) / 100 : 0; };
   const DEFAULT_TYPES = {rest: {label: 'Descanso', icon: '💪', kcal: 2400, protein: 160, carbs: 270, fat: 70, satFatMax: 20, fiber: 30}};
 
   let C = null, CU = null;                      // cache of the current user's food data (kv "food_<user>")
@@ -29,7 +35,7 @@ const FOOD = (() => {
   const strip = m => { const o = Object.assign({}, m); delete o._sha; return o; };
   const r1 = v => Math.round((v || 0) * 10) / 10;
   const r0 = v => Math.round(v || 0);
-  const modelName = id => 'Claude ' + id.replace(/^claude-/, '').replace(/-(\d+)-(\d+)$/, ' $1.$2').replace(/-(\d+)$/, ' $1').replace(/^\w/, c => c.toUpperCase());
+  const modelName = id => 'Claude ' + id.replace(/^claude-/, '').replace(/-\d{8}$/, '').replace(/-(\d+)-(\d+)$/, ' $1.$2').replace(/-(\d+)$/, ' $1').replace(/^\w/, c => c.toUpperCase());
 
   async function cache(u = S.user) {
     if (C && CU === u) return C;
@@ -38,11 +44,33 @@ const FOOD = (() => {
     return C;
   }
   const save = () => DB.set('food_' + CU, C);
-  const cfg = async () => Object.assign({model: 'claude-sonnet-5-5', auto: true, usd: 0, n: 0}, await DB.get('foodcfg') || {});
+  const cfg = async () => {
+    const c = Object.assign({auto: true, usd: 0, n: 0}, await DB.get('foodcfg') || {});
+    if (!c.family) c.family = familyOf(c.model);                 // up to v1.0.4 the exact model was saved
+    delete c.model; return c;
+  };
+  const newest = c => (c.latest || {})[c.family] || FAMILIES[c.family].known[0];
+  const apiHeaders = key => ({'content-type': 'application/json', 'x-api-key': key, 'anthropic-version': '2026-10-21', 'anthropic-dangerous-direct-browser-access': 'true'});
+  /** Newest model of each family according to the API (GET /v1/models), asked at most every 12 h. Fills c.latest. */
+  async function latestModels(c) {
+    if (!c.key || (c.latest && c.latestKey === c.key.slice(-6) && Date.now() - c.latestAt < 12 * 3600000)) return;
+    try {
+      const r = await fetch('https://api.anthropic.com/v1/models?limit=1000', {headers: apiHeaders(c.key), signal: AbortSignal.timeout(5000)});
+      if (!r.ok) return;
+      const latest = {}, no = x => x && x.supported === false;
+      for (const {id, capabilities: k} of (await r.json()).data || []) {
+        if (!versionOf(id) || k && (no(k.image_input) || no(k.structured_outputs) || no(k.effort))) continue;
+        const f = familyOf(id);
+        if (versionOf(id) >= versionOf(FAMILIES[f].known[0]) && versionOf(id) > versionOf(latest[f] || '')) latest[f] = id;
+      }
+      Object.assign(c, {latest, latestAt: Date.now(), latestKey: c.key.slice(-6)});
+      await DB.set('foodcfg', Object.assign(await cfg(), {latest, latestAt: c.latestAt, latestKey: c.latestKey}));
+    } catch (e) {}                                               // no answer: the known models are used
+  }
   // Daily spend cap: profile.json "aiDailyMax" (USD, set in the repo, not editable in the app). Counted per phone.
   const dailyMax = () => +profile().aiDailyMax || 0;
   const spentToday = c => (c.day && c.day.date === today()) ? c.day.usd : 0;
-  const callCost = model => { const p = PRICE[model] || [4, 20]; return (3000 * p[0] + 1200 * p[1]) / 1e6; };   // typical photo estimate
+  const callCost = model => { const p = priceOf(model); return (3000 * p[0] + 1200 * p[1]) / 1e6; };   // typical photo estimate
   const profile = () => (C && C.profile) || {dayTypes: DEFAULT_TYPES, weekly: {}, supplements: [], quick: [], micros: {}};
 
   /* ---------------------------------------------------------------- day maths */
@@ -147,7 +175,7 @@ Write "title" (max 6 words), item names and "comment" in Spanish (Spain), addres
     const c = await cfg();
     if (!c.key) throw new Error('Falta la API key (⚙ en Comida)');
     const max = dailyMax();
-    if (max && spentToday(c) + callCost(c.model) > max)
+    if (max && spentToday(c) + callCost(newest(c)) > max)
       throw new Error(`Límite de ${max.toFixed(2)} $ al día alcanzado: queda pendiente para mañana`);
     const content = [];
     const b64 = m.photo ? await photoB64(m) : null;
@@ -159,28 +187,34 @@ Write "title" (max 6 words), item names and "comment" in Spanish (Spain), addres
       `Meal: ${SLOT[m.slot] || m.slot || ''} at ${m.time || '?'} on ${m.date} (${T.label} day: target ${T.kcal} kcal, ${T.protein} g protein; before this meal he had logged ${r0(so.kcal)} kcal and ${r0(so.protein)} g protein).`,
       m.note ? `His note: ${m.note}` : (b64 ? 'No note.' : ''),
       b64 ? 'Estimate the nutrition of this meal.' : 'There is no photo: estimate from the description.'].filter(Boolean).join('\n')});
-    const body = {model: c.model, max_tokens: 16000, system: systemPrompt(),
+    const body = {max_tokens: 16000, system: systemPrompt(),
       output_config: {effort: 'low', format: {type: 'json_schema', schema: SCHEMA}}, messages: [{role: 'user', content}]};
-    const headers = {'content-type': 'application/json', 'x-api-key': c.key, 'anthropic-version': '2026-10-21', 'anthropic-dangerous-direct-browser-access': 'true'};
-    if (/^claude-(opus|sonnet)-5-5$/.test(c.model)) { body.fallbacks = 'default'; headers['anthropic-beta'] = 'server-side-fallback-2026-07-01'; }
-    let r;
-    try { r = await fetch('https://api.anthropic.com/v1/messages', {method: 'POST', headers, body: JSON.stringify(body)}); }
-    catch (e) { throw new Error('Sin conexión con la API'); }
-    const j = await r.json().catch(() => ({}));
+    await latestModels(c);
+    let r, j, model;
+    for (model of new Set([newest(c), ...FAMILIES[c.family].known])) {
+      const headers = apiHeaders(c.key), req = Object.assign({model}, body);
+      if (c.family !== 'haiku' && versionOf(model) >= 5.05) { req.fallbacks = 'default'; headers['anthropic-beta'] = 'server-side-fallback-2026-07-01'; }
+      try { r = await fetch('https://api.anthropic.com/v1/messages', {method: 'POST', headers, body: JSON.stringify(req)}); }
+      catch (e) { throw new Error('Sin conexión con la API'); }
+      j = await r.json().catch(() => ({}));
+      // this model can't be used (no access, data retention, other request rules): try the one before it
+      if (![400, 403, 404].includes(r.status) || /credit|balance|billing/i.test((j.error && j.error.message) || '')) break;
+    }
     if (!r.ok) {
       const msg = (j.error && j.error.message) || '';
       throw new Error(r.status === 401 ? 'API key no válida' : /credit|balance|billing/i.test(msg) ? 'Sin saldo en la cuenta de la API' :
         r.status === 429 || r.status === 529 ? 'La API está saturada: prueba en un rato' : `API ${r.status}${msg ? ': ' + msg.slice(0, 120) : ''}`);
     }
-    const u = j.usage || {}, p = PRICE[j.model] || PRICE[c.model] || [4, 20];
+    const u = j.usage || {}, p = priceOf(j.model || model);
     const cost = ((u.input_tokens || 0) + (u.cache_creation_input_tokens || 0) * 1.25 + (u.cache_read_input_tokens || 0) * 0.1) * p[0] / 1e6 + (u.output_tokens || 0) * p[1] / 1e6;
     c.usd = (c.usd || 0) + cost; c.day = {date: today(), usd: spentToday(c) + cost};
     c.n = (c.n || 0) + 1; await DB.set('foodcfg', c);
     if (j.stop_reason === 'refusal') throw new Error('Claude no ha querido analizar esta foto');
     if (j.stop_reason === 'max_tokens') throw new Error('Respuesta cortada: vuelve a intentarlo');
+    if (j.stop_reason === 'schema_enforcement_failed') throw new Error('Respuesta incompleta: vuelve a intentarlo');
     const txt = (j.content || []).filter(b => b.type === 'text').map(b => b.text).join('');
     let est; try { est = JSON.parse(txt); } catch (e) { throw new Error('Respuesta no válida de la API'); }
-    return {est, model: j.model || c.model};
+    return {est, model: j.model || model};
   }
   async function runAnalysis(m, quiet) {
     m.status = 'busy'; m.error = null; await save();
@@ -478,18 +512,19 @@ Write "title" (max 6 words), item names and "comment" in Spanish (Spain), addres
     };
   }
   async function cfgSheet() {
-    const c = await cfg();
+    const c = await cfg(); await latestModels(c);
     openSheet(`<h2 style="margin-top:0">⚙ Estimación con Claude</h2>
       <p class="small">Con una API key de Anthropic, la estimación sale <b>al momento</b> desde el móvil. Sin ella, los platos quedan pendientes y Claude los estima cuando se lo pidas en el chat.</p>
       <label class="small mut">API key</label><input type="password" id="fk" class="sel" style="width:100%" autocomplete="off" placeholder="sk-ant-api03-…" value="${esc(c.key || '')}">
-      <label class="small mut" style="display:block;margin-top:10px">Modelo</label><select id="fm" class="sel" style="width:100%">${MODELS.map(([k, l]) => `<option value="${k}" ${k === c.model ? 'selected' : ''}>${l}</option>`).join('')}</select>
+      <label class="small mut" style="display:block;margin-top:10px">Modelo</label><select id="fm" class="sel" style="width:100%">${Object.entries(FAMILIES).map(([k, f]) => `<option value="${k}" ${k === c.family ? 'selected' : ''}>${modelName(newest(Object.assign({}, c, {family: k}))).replace('Claude ', '')} · ${f.label}</option>`).join('')}</select>
+      <p class="tiny mut" style="margin:4px 0 0">Siempre el último disponible: cuando salga uno nuevo, la app lo usa sola.</p>
       <label class="row" style="gap:8px;margin-top:12px"><input type="checkbox" id="fa" ${c.auto ? 'checked' : ''}><span class="small">Estimar en cuanto guardo la foto</span></label>
       <p class="small" style="margin-top:12px">Gastado desde este móvil: <b>~${(c.usd || 0).toFixed(2)} $</b> en ${c.n || 0} estimaciones.${dailyMax() ? `<br>Hoy: <b>${spentToday(c).toFixed(2)} / ${dailyMax().toFixed(2)} $</b> (límite diario; lo que pase de ahí queda pendiente).` : ''}</p>
       <button class="btn primary big" id="fksave">Guardar</button>
       <p class="tiny mut">La clave se guarda solo en este móvil (no se sube al repo) y solo se envía a api.anthropic.com. Créala en console.anthropic.com → API keys, y si se pierde el móvil, bórrala allí.</p>`);
     $('#fksave').onclick = async () => {
       const k = $('#fk').value.trim();
-      await DB.set('foodcfg', Object.assign(c, {key: k || null, model: $('#fm').value, auto: $('#fa').checked}));
+      await DB.set('foodcfg', Object.assign(c, {key: k || null, family: $('#fm').value, auto: $('#fa').checked}));
       closeSheet(); toast(k ? 'Guardado' : 'Sin API key: Claude estimará en el chat'); render();
     };
   }
