@@ -4,7 +4,7 @@
  */
 'use strict';
 
-const VERSION = '1.0.2';
+const VERSION = '1.0.3';
 const $ = (s, el = document) => el.querySelector(s);
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const pad = n => String(n).padStart(2, '0');
@@ -108,7 +108,7 @@ function watchCard(g) {
 const painTxt = l => { const v = l.pain ?? l.knee; return v != null ? ` · ${l.painArea || 'rodilla'} ${v}/10` : ''; };
 
 /* ------------------------------------------------------------------ Garmin activities (runs, trail, ski…)
- * users/<id>/activities/YYYY-MM.json, written 3 times a day (9, 15, 21 h CET) by the data repo's GitHub Action (tools/garmin_sync.py):
+ * users/<id>/activities/YYYY-MM.json, written by the data repo's GitHub Action (tools/garmin_sync.py), started by garminAuto() and by a schedule:
  * {"activities": {"<id>": {id, date, start, sport, name, durationMin, km, elevGain, paceSec, avgHR, calories, …}},
  *  "days": {"YYYY-MM-DD": {kcal, activeKcal, steps, restingHR}}}
  * A strength activity already merged into a log (log.garmin.activityId) or logged in the app the same morning is
@@ -283,7 +283,7 @@ async function viewForma() {
   let html = `<a href="#/hoy" class="small">‹ Hoy</a><h1>Forma</h1>${K.updated ? `<p class="tiny mut">Garmin, actualizado ${esc(short(K.updated.slice(0, 10)))} ${esc(K.updated.slice(11, 16))}</p>` : ''}`;
   const rd = readyToday();
   const rpts = Object.entries(S.gdays || {}).filter(([dd, v]) => dd >= addDays(today(), -30) && v.ready).sort().map(([dd, v]) => ({x: dd, y: v.ready.score, label: String(v.ready.score)}));
-  if (rd || rpts.length) html += `<h2>Disposición para entrenar</h2><div class="card">${rd ? readyHTML(rd, true) : '<p class="small mut">La de hoy se calcula cuando el reloj sincroniza el sueño (9 h).</p>'}
+  if (rd || rpts.length) html += `<h2>Disposición para entrenar</h2><div class="card">${rd ? readyHTML(rd, true) : '<p class="small mut">La de hoy se calcula cuando llega el sueño del reloj.</p>'}
     ${rd ? `<div style="margin-top:10px">${Object.entries(rd.parts || {}).map(([k, v]) => `<div class="row" style="gap:8px;margin:3px 0"><span class="small" style="width:104px">${READY_PART[k] || k}</span><div class="grow" style="background:var(--line);border-radius:6px;height:10px"><div style="width:${v}%;background:${v >= 70 ? 'var(--acc)' : v >= 45 ? '#D99A2B' : '#C0492B'};height:10px;border-radius:6px"></div></div><span class="small" style="width:28px;text-align:right">${v}</span></div>`).join('')}</div>` : ''}
     ${rpts.length >= 3 ? lineSVG(rpts, {aria: 'Disposición 30 días', h: 140, zero: true}) : ''}
     <p class="tiny mut">Estimación propia con tu VFC nocturna y tu FC en reposo frente a tu media, el sueño, el Body Battery y la carga. El fénix 6 no la calcula.</p></div>`;
@@ -320,9 +320,30 @@ async function viewForma() {
 async function garminNow() {
   try {
     const r = await GH.api('actions/workflows/garmin.yml/dispatches', {method: 'POST', body: JSON.stringify({ref: S.cfg.branch || 'main'})});
-    if (r.status === 204) { toast('Garmin: sincronizando… en 1-2 minutos aparece'); setTimeout(() => sync(), 100000); return; }
-    toast(r.status === 403 || r.status === 404 ? 'El token de este móvil no puede lanzar Actions: se sincroniza solo a las 9, 15 y 21 h' : `GitHub respondió ${r.status}`);
+    await DB.set('garminAuto', S.gAuto = {at: Date.now(), status: r.status});
+    if (r.status === 204) { toast('Garmin: sincronizando… en 1-2 minutos aparece'); garminFetchSoon(); return; }
+    toast(garminDenied(r.status) ? 'El token de este móvil no puede lanzar Actions: dale el permiso Actions (lectura y escritura) en GitHub' : `GitHub respondió ${r.status}`);
   } catch (e) { toast('Sin conexión'); }
+}
+const garminDenied = st => st === 403 || st === 404;
+function garminFetchSoon() { setTimeout(() => sync(), 50000); setTimeout(() => sync(), 110000); }   // the workflow takes ~30 s
+/** Are the watch data old enough to ask for new ones? `updated` = last sync (local time), `last` = last request (ms). */
+function garminStale(now, updated, last, hasReady) {
+  if (last && now - last < 30 * 60000) return false;             // at most one request every 30 min per phone
+  const age = now - new Date(updated).getTime();
+  if (!(age >= 0 && age < 2 * 3600000)) return true;             // over 2 h old (or an unreadable date)
+  return !hasReady && new Date(now).getHours() >= 6 && age > 30 * 60000;   // morning: last night's sleep is still missing
+}
+/** GitHub's schedule runs hours late, so opening the app starts the sync when the data are old. Silent; only people with a watch. */
+async function garminAuto() {
+  if (!S.kpis || document.visibilityState !== 'visible') return;
+  try {
+    const last = S.gAuto = await DB.get('garminAuto') || {};
+    if (!garminStale(Date.now(), S.kpis.updated, last.at, !!readyToday())) return;
+    const r = await GH.api('actions/workflows/garmin.yml/dispatches', {method: 'POST', body: JSON.stringify({ref: S.cfg.branch || 'main'})});
+    await DB.set('garminAuto', S.gAuto = {at: Date.now(), status: r.status});
+    if (r.status === 204) garminFetchSoon();
+  } catch (e) {}                                                  // offline: the next sync tries again
 }
 
 /* ------------------------------------------------------------------ sync with the private GitHub data repo
@@ -405,6 +426,7 @@ async function doSync() {
     await pull();
     setSync('ok');
     softRender();
+    garminAuto();
   } catch (e) {
     const msg = e.status === 401 ? 'Token no válido o caducado (Ajustes)' : e.status === 404 ? 'No encuentro el repo (Ajustes)' : e.status ? `GitHub respondió ${e.status}` : 'Sin conexión';
     setSync(e.status ? 'error' : 'offline', msg);
@@ -1609,7 +1631,7 @@ views.ajustes = () => {
          <button class="btn ghost small" id="disc" style="margin-top:10px">Desconectar este dispositivo</button>`
       : `<p class="small mut">${S.cfg && S.cfg.local ? 'Usando la app sin sincronizar: el historial solo está en este dispositivo.' : ''}</p><a class="btn primary" href="#/inicio" id="connect">Conectar con el repo de datos</a>`}</div>
     ${synced() && (S.acts || []).length ? `<h2>Garmin</h2><div class="card"><p class="small">${(S.acts || []).length} actividades del reloj · última: ${esc(short(S.acts[S.acts.length - 1].date))}.</p>
-      <p class="small mut">Se sincronizan solas a las 9, 15 y 21 h.</p><button class="btn" id="garmin-now" style="margin-top:8px">⌚ Sincronizar Garmin ahora</button></div>` : ''}
+      <p class="small mut">${garminDenied((S.gAuto || {}).status) ? '⚠ El token de este móvil no puede lanzar la sincronización: en GitHub, dale el permiso Actions (lectura y escritura) para el repo de datos.' : 'Se sincronizan solas al abrir la app si han pasado más de 2 horas.'}</p><button class="btn" id="garmin-now" style="margin-top:8px">⌚ Sincronizar Garmin ahora</button></div>` : ''}
     <h2>Copia de seguridad</h2><div class="card"><p class="small mut">${S.logs.length} sesiones de ${esc(S.me.name)} en este dispositivo.</p>
       <div class="row wrap" style="margin-top:8px"><button class="btn" id="exp">⬇ Exportar</button><label class="btn ghost">⬆ Importar<input type="file" id="imp" accept="application/json,.json" hidden></label></div></div>
     ${S.me.foodOnly ? '' : '<p><a class="btn" href="#/rutinas">Rutinas ›</a></p>'}
