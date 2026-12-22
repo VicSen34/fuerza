@@ -25,7 +25,7 @@ fénix 6), from overnight HRV and resting HR against your own baseline, sleep, B
 Connect doesn't show: energy balance (food eaten vs calories burned), weekly km ramp, intensity split, longest run and
 a projection of the half-marathon prediction to race day.
 **Garmin sync on open** (v1.0.3): when the watch data are over 2 h old (or last night's sleep is missing), opening the app
-starts the data repo's workflow, at most once every 30 min. The phone's token needs *Actions: read and write* on that repo.
+starts the data repo's workflow, at most once every 30 min (a refused request is retried after 1 min). The phone's token needs *Actions: read and write* on that repo.
 
 Open it in Chrome on Android, then use "Añadir a pantalla de inicio" to install it. Workout logs stay on the device, in IndexedDB.
 

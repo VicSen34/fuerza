@@ -4,7 +4,7 @@
  */
 'use strict';
 
-const VERSION = '1.0.3';
+const VERSION = '1.0.4';
 const $ = (s, el = document) => el.querySelector(s);
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const pad = n => String(n).padStart(2, '0');
@@ -328,21 +328,21 @@ async function garminNow() {
 const garminDenied = st => st === 403 || st === 404;
 function garminFetchSoon() { setTimeout(() => sync(), 50000); setTimeout(() => sync(), 110000); }   // the workflow takes ~30 s
 /** Are the watch data old enough to ask for new ones? `updated` = last sync (local time), `last` = last request (ms). */
-function garminStale(now, updated, last, hasReady) {
-  if (last && now - last < 30 * 60000) return false;             // at most one request every 30 min per phone
+function garminStale(now, updated, last, hasReady, failed) {
+  if (last && now - last < (failed ? 1 : 30) * 60000) return false;   // one request every 30 min per phone; a refused one is retried after 1 min
   const age = now - new Date(updated).getTime();
   if (!(age >= 0 && age < 2 * 3600000)) return true;             // over 2 h old (or an unreadable date)
   return !hasReady && new Date(now).getHours() >= 6 && age > 30 * 60000;   // morning: last night's sleep is still missing
 }
-/** GitHub's schedule runs hours late, so opening the app starts the sync when the data are old. Silent; only people with a watch. */
+/** GitHub's schedule runs hours late, so opening the app starts the sync when the data are old. Only people with a watch. */
 async function garminAuto() {
   if (!S.kpis || document.visibilityState !== 'visible') return;
   try {
     const last = S.gAuto = await DB.get('garminAuto') || {};
-    if (!garminStale(Date.now(), S.kpis.updated, last.at, !!readyToday())) return;
+    if (!garminStale(Date.now(), S.kpis.updated, last.at, !!readyToday(), !!last.at && last.status !== 204)) return;
     const r = await GH.api('actions/workflows/garmin.yml/dispatches', {method: 'POST', body: JSON.stringify({ref: S.cfg.branch || 'main'})});
     await DB.set('garminAuto', S.gAuto = {at: Date.now(), status: r.status});
-    if (r.status === 204) garminFetchSoon();
+    if (r.status === 204) { garminFetchSoon(); if (!location.hash.startsWith('#/sesion')) toast('⌚ Actualizando los datos del reloj…'); }
   } catch (e) {}                                                  // offline: the next sync tries again
 }
 
@@ -1630,7 +1630,7 @@ views.ajustes = () => {
          <div class="row wrap" style="margin-top:8px"><button class="btn" id="sync-now">⟳ Sincronizar ahora</button><button class="btn ghost" id="invite">📱 Añadir otro móvil</button></div>
          <button class="btn ghost small" id="disc" style="margin-top:10px">Desconectar este dispositivo</button>`
       : `<p class="small mut">${S.cfg && S.cfg.local ? 'Usando la app sin sincronizar: el historial solo está en este dispositivo.' : ''}</p><a class="btn primary" href="#/inicio" id="connect">Conectar con el repo de datos</a>`}</div>
-    ${synced() && (S.acts || []).length ? `<h2>Garmin</h2><div class="card"><p class="small">${(S.acts || []).length} actividades del reloj · última: ${esc(short(S.acts[S.acts.length - 1].date))}.</p>
+    ${synced() && (S.acts || []).length ? `<h2>Garmin</h2><div class="card"><p class="small">${(S.acts || []).length} actividades del reloj · última: ${esc(short(S.acts[S.acts.length - 1].date))}.${S.kpis ? ` Datos del reloj: ${esc(short(S.kpis.updated.slice(0, 10)))}, ${esc(S.kpis.updated.slice(11, 16))}.` : ''}</p>
       <p class="small mut">${garminDenied((S.gAuto || {}).status) ? '⚠ El token de este móvil no puede lanzar la sincronización: en GitHub, dale el permiso Actions (lectura y escritura) para el repo de datos.' : 'Se sincronizan solas al abrir la app si han pasado más de 2 horas.'}</p><button class="btn" id="garmin-now" style="margin-top:8px">⌚ Sincronizar Garmin ahora</button></div>` : ''}
     <h2>Copia de seguridad</h2><div class="card"><p class="small mut">${S.logs.length} sesiones de ${esc(S.me.name)} en este dispositivo.</p>
       <div class="row wrap" style="margin-top:8px"><button class="btn" id="exp">⬇ Exportar</button><label class="btn ghost">⬆ Importar<input type="file" id="imp" accept="application/json,.json" hidden></label></div></div>
