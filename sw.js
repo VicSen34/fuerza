@@ -1,6 +1,6 @@
 // Salve service worker: works offline. Data JSON = network first; images = cache first.
-const CACHE = 'salve-v6';
-const SHELL = ['./', 'index.html', 'app.css', 'app.js', 'comida.js', 'manifest.webmanifest', 'icons/icon-192.png', 'icons/icon-512.png', 'icons/apple-touch-icon.png',
+const CACHE = 'salve-v7';
+const SHELL = ['./', 'index.html', 'app.css', 'app.js', 'escaner.js', 'comida.js', 'manifest.webmanifest', 'icons/icon-192.png', 'icons/icon-512.png', 'icons/apple-touch-icon.png',
   'data/exercises.json', 'data/routines.json', 'data/plan.json'];
 
 self.addEventListener('install', e => {

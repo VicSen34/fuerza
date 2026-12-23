@@ -6,6 +6,8 @@
  *                      users/<id>/food/img/<id>.jpg    photo (≤1024 px), deleted after 60 days
  * Estimates come either from the Claude API right on the phone (own API key, kept on this device only) or later from
  * Claude in a chat session, which reads the meals with status "pending" and fills in "est".
+ * Packaged food can be scanned instead (escaner.js): the label values come from Open Food Facts, with no AI cost, and the
+ * meal is saved with "by": "barcode" and its "code".
  */
 const FOOD = (() => {
   const KEEP_DAYS = 60;
@@ -168,7 +170,8 @@ How to estimate:
 - Identify each component, estimate its grams from plate and cutlery size, and include hidden fats (cooking oil, sauces, dressings) and drinks.
 - Values are for the whole portion: kcal, protein/carbs/fat/satFat/fiber/sugar in grams, and the micronutrients in the units of their names (mg, µg = ug, g).
 - Rough is fine: he does not need precision, but avoid systematic under-estimation. When unsure, pick the most likely portion and lower the confidence.
-- If the image shows no food or drink, return zeros, an empty items list, confidence "baja" and say so in the comment.
+- If the photo is a nutrition label, use its values for the amount in the note (without a note, one serving).
+- If the image shows no food, drink or label, return zeros, an empty items list, confidence "baja" and say so in the comment.
 Write "title" (max 6 words), item names and "comment" in Spanish (Spain), addressing him as "tú". The comment is 1-2 short sentences: one practical, encouraging tip linked to his goals (protein, saturated fat, carbs around training), no moralising.`;
   }
   async function analyze(m) {
@@ -322,10 +325,11 @@ Write "title" (max 6 words), item names and "comment" in Spanish (Spain), addres
   function slotFor(hm) { const h = +hm.slice(0, 2) + (+hm.slice(3) / 60);
     return h < 11 ? 'desayuno' : h < 12.75 ? 'media' : h < 16.5 ? 'comida' : h < 19.75 ? 'merienda' : 'cena'; }
   const newId = (date, hm) => `${date}-${hm.replace(':', '')}-${Math.random().toString(36).slice(2, 6)}`;
-  async function addMeal({date, time, slot, note, b64, est, title, by}) {
+  async function addMeal({date, time, slot, note, b64, est, title, by, code}) {
     const m = {id: newId(date, time), date, time, slot: slot || slotFor(time), title: title || (b64 ? 'Plato' : (note || 'Comida').slice(0, 40)),
       note: note || '', photo: !!b64, status: est ? 'done' : 'pending', est: est || null, by: est ? by || 'quick' : null, created: new Date().toISOString()};
     if (title) m.titleSet = true;
+    if (code) m.code = code;
     if (b64) await DB.set('fimg_' + m.id, b64);
     C.meals[m.id] = m; await save();
     const c = await cfg(), now = !est && c.key && c.auto && navigator.onLine !== false;
@@ -352,9 +356,10 @@ Write "title" (max 6 words), item names and "comment" in Spanish (Spain), addres
 
   /* ---------------------------------------------------------------- views */
   const bar = (v, max, over) => `<div class="fbar ${over ? 'over' : ''}"><i style="width:${Math.min(100, max ? v / max * 100 : 0)}%"></i></div>`;
+  const BARS = '<svg viewBox="0 0 24 18" width="22" height="17" fill="currentColor" aria-hidden="true"><path d="M0 0h2v18H0zM4 0h1v18H4zM7 0h3v18H7zM12 0h1v18h-1zM15 0h2v18h-2zM19 0h1v18h-1zM22 0h2v18h-2z"/></svg>';
   function mealRow(m) {
     const e = m.est, st = m.status === 'busy' ? '⟳ estimando…' : !e ? `⏳ pendiente${m.error ? ` · ${esc(m.error)}` : ''}` : `${r0(e.kcal)} kcal · ${r0(e.protein)} g prot.`;
-    return `<li><a class="li" href="#/plato/${m.id}">${m.photo ? `<img class="fthumb" data-fimg="${m.id}" alt="">` : `<span class="fthumb ph">${m.by === 'quick' ? '⭐' : '✍️'}</span>`}
+    return `<li><a class="li" href="#/plato/${m.id}">${m.photo ? `<img class="fthumb" data-fimg="${m.id}" alt="">` : `<span class="fthumb ph">${m.by === 'quick' ? '⭐' : m.by === 'barcode' ? BARS : '✍️'}</span>`}
       <div class="grow"><b>${esc(m.title || 'Plato')}</b><div class="mut small">${esc(m.time || '')} · ${esc(SLOT[m.slot] || '')} · ${st}</div></div>›</a></li>`;
   }
   function weekHTML(date) {
@@ -387,7 +392,7 @@ Write "title" (max 6 words), item names and "comment" in Spanish (Spain), addres
         ${T.tip ? `<p class="tiny mut" style="margin:6px 0 0">${esc(T.tip)}</p>` : ''}</div>`;
     const hs = hints(date, t, T);
     if (hs.length) html += `<div class="note">${hs.join('<br>')}</div>`;
-    html += `<div class="row wrap"><button class="btn primary grow" data-f="cam">📷 Foto</button><button class="btn grow" data-f="txt">✍️ Escribir</button><button class="btn grow" data-f="quick">⭐ Rápido</button></div>
+    html += `<div class="row wrap fadd"><button class="btn primary grow" data-f="cam">📷 Foto</button><button class="btn grow" data-f="txt">✍️ Escribir</button><button class="btn grow" data-f="quick">⭐ Rápido</button><button class="btn grow" data-f="scan">${BARS} Código</button></div>
       <p class="tiny mut" style="text-align:center;margin:4px 0 0"><a href="#" data-f="gal">o elegir una foto de la galería</a></p>
       <input type="file" id="fcam" accept="image/*" capture="environment" hidden><input type="file" id="fgal" accept="image/*" hidden>`;
     if (allPending) html += `<div class="card"><p class="small" style="margin:0">⏳ <b>${allPending}</b> plato${allPending > 1 ? 's' : ''} sin estimar. ${c.key ? '' : 'Pídeselo a Claude en el chat: <i>«estima mis comidas pendientes»</i>.'}</p>
@@ -428,6 +433,7 @@ Write "title" (max 6 words), item names and "comment" in Spanish (Spain), addres
       if (f === 'gal') { ev.preventDefault(); $('#fgal').click(); }
       if (f === 'txt') addSheet(date, null);
       if (f === 'quick') quickSheet(date);
+      if (f === 'scan') scanSheet(date);
       if (f === 'type') { ev.preventDefault(); typeSheet(date); }
       if (f === 'cfg') cfgSheet();
       if (f === 'me') meSheet(date);
@@ -435,19 +441,122 @@ Write "title" (max 6 words), item names and "comment" in Spanish (Spain), addres
     };
   }
   function timeFor(date) { return date === today() ? nowHM() : '14:00'; }
+  const whenRow = hm => `<div class="row" style="gap:8px;margin:8px 0"><input type="time" id="ft" value="${hm}" class="sel"><select id="fs" class="sel grow">${SLOTS.map(([k, l]) => `<option value="${k}" ${k === slotFor(hm) ? 'selected' : ''}>${l}</option>`).join('')}</select></div>`;
+  const whenSync = hm => { $('#ft').onchange = () => { $('#fs').value = slotFor($('#ft').value || hm); }; };
   function addSheet(date, b64) {
     const hm = timeFor(date);
     openSheet(`<h2 style="margin-top:0">${b64 ? 'Nuevo plato' : '¿Qué has comido?'}</h2>
       ${b64 ? `<img class="fbig" src="data:image/jpeg;base64,${b64}" alt="">` : ''}
-      <div class="row" style="gap:8px;margin:8px 0"><input type="time" id="ft" value="${hm}" class="sel"><select id="fs" class="sel grow">${SLOTS.map(([k, l]) => `<option value="${k}" ${k === slotFor(hm) ? 'selected' : ''}>${l}</option>`).join('')}</select></div>
+      ${whenRow(hm)}
       <textarea id="fn" rows="${b64 ? 2 : 4}" placeholder="${b64 ? 'Nota opcional: «media ración», «con mayonesa», «2 cervezas»…' : 'Ej.: lentejas con chorizo (un plato hondo), pan, una pera'}"></textarea>
       <button class="btn primary big" id="fsave" style="margin-top:10px">Guardar</button>
       <p class="tiny mut">${b64 ? 'La foto se guarda 2 meses en tu repo privado.' : ''}</p>`);
-    $('#ft').onchange = () => { $('#fs').value = slotFor($('#ft').value || hm); };
+    whenSync(hm);
     $('#fsave').onclick = async () => {
       const note = $('#fn').value.trim(), time = $('#ft').value || hm, slot = $('#fs').value;
       if (!b64 && !note) return toast('Escribe qué has comido');
       closeSheet(); await addMeal({date, time, slot, note, b64}); viewDay(date);
+    };
+  }
+  /* ---------------------------------------------------------------- packaged food: barcode -> Open Food Facts
+   * Only the code is sent. Products are kept on this phone (kv "foodprod") with the last amount eaten, so the usual ones
+   * open at once and without signal. Values are per 100 g (or 100 ml). */
+  const OFF = 'https://world.openfoodfacts.org/api/v2/product/', PROD_DAYS = 30, PROD_MAX = 200;
+  const OFF_MACROS = {protein: 'proteins', carbs: 'carbohydrates', fat: 'fat', satFat: 'saturated-fat', fiber: 'fiber', sugar: 'sugars'};
+  const OFF_MICROS = {sodium_mg: 'sodium', potassium_mg: 'potassium', calcium_mg: 'calcium', iron_mg: 'iron', magnesium_mg: 'magnesium',
+    zinc_mg: 'zinc', vitC_mg: 'vitamin-c', vitD_ug: 'vitamin-d', b12_ug: 'vitamin-b12'};
+  const num = v => v == null || v === '' || !isFinite(v) || +v < 0 ? null : +v;
+  /** Open Food Facts product -> {code, name, brand, qty, unit, pack, serving, per: {kcal, protein, …, micros} | null, missing, odd} */
+  function readProduct(code, p) {
+    const n = p.nutriments || {}, est = p.nutriments_estimated || {};       // est: their own estimate from the ingredients
+    const label = k => num(n[k + '_100g']), any = k => label(k) ?? num(est[k + '_100g']);
+    const kj = label('energy-kj') ?? label('energy'), kcal = label('energy-kcal') ?? (kj == null ? null : kj / 4.184);
+    const out = {code, name: (p.product_name_es || p.product_name || 'Producto').trim(), brand: (p.brands || '').split(',')[0].trim(), qty: p.quantity || '',
+      unit: /l$/i.test(p.product_quantity_unit || p.serving_quantity_unit || '') ? 'ml' : 'g', pack: num(p.product_quantity), serving: num(p.serving_quantity), per: null, missing: []};
+    if (kcal == null) return out;
+    const per = out.per = {kcal, micros: {}};
+    for (const [k, o] of Object.entries(OFF_MACROS)) { per[k] = any(o) ?? 0; if (label(o) == null) out.missing.push(k); }
+    for (const [k, o] of Object.entries(OFF_MICROS)) per.micros[k] = (any(o) ?? 0) * (k.endsWith('_ug') ? 1e6 : 1e3);   // they come in grams
+    per.micros.omega3_g = (any('eicosapentaenoic-acid') ?? 0) + (any('docosahexaenoic-acid') ?? 0);
+    // anyone can edit the database: do the calories match the macros (and the alcohol, in % vol)?
+    const sum = 4 * per.protein + 4 * per.carbs + 9 * per.fat + 2 * per.fiber + 7 * 0.789 * (label('alcohol') ?? 0);
+    out.odd = kcal > 950 || Math.abs(kcal - sum) > Math.max(25, 0.25 * kcal);
+    return out;
+  }
+  async function findProduct(code) {
+    const all = await DB.get('foodprod') || {}, hit = all[code];
+    if (hit && Date.now() - hit.at < PROD_DAYS * 86400000) return hit;
+    let r, j;
+    try {
+      r = await fetch(`${OFF}${code}.json?lc=es&fields=product_name,product_name_es,brands,quantity,product_quantity,product_quantity_unit,serving_quantity,serving_quantity_unit,nutriments`, {signal: AbortSignal.timeout(12000)});
+      if (!r.ok && r.status !== 404) throw new Error('HTTP ' + r.status);
+      j = await r.json();
+    } catch (e) { if (hit) return hit; throw new Error('No se pudo consultar Open Food Facts. Prueba otra vez con conexión.'); }
+    if (!j.product || !j.status) return null;
+    return keepProduct(Object.assign(readProduct(code, j.product), {at: Date.now(), last: hit && hit.last}));
+  }
+  async function keepProduct(p) {
+    const all = await DB.get('foodprod') || {}; if (p.per) all[p.code] = p;
+    const old = Object.keys(all).sort((a, b) => all[b].at - all[a].at).slice(PROD_MAX); old.forEach(k => delete all[k]);
+    await DB.set('foodprod', all); return p;
+  }
+  function productEst(p, g) {
+    const e = scaleEst(Object.assign({title: '', items: [], confidence: p.odd || p.missing.some(k => k !== 'fiber' && k !== 'sugar') ? 'media' : 'alta', comment: 'Datos de la etiqueta, de Open Food Facts.'}, p.per), g / 100);
+    e.title = p.name; e.items = [{name: p.name, grams: r0(g), kcal: r0(e.kcal), protein: e.protein}];
+    return e;
+  }
+  async function scanSheet(date) {
+    openSheet(`<h2 style="margin-top:0">Código de barras</h2>
+      <div class="scan"><video id="sv" playsinline muted></video><i></i><button class="btn small" id="st" hidden>🔦 Luz</button></div>
+      <p class="small mut" id="sm" role="status">Encuadra el código del envase.</p>
+      <div class="row" style="gap:8px"><input id="sc" class="sel grow" inputmode="numeric" autocomplete="off" placeholder="o escribe el número" aria-label="Número del código de barras"><button class="btn small" id="sb">Buscar</button></div>`);
+    const v = $('#sv');
+    $('#sb').onclick = () => { const code = SCAN.valid($('#sc').value); if (code) productSheet(date, code); else $('#sm').textContent = 'Ese número no cuadra: revisa las cifras (8, 12 o 13).'; };
+    $('#sc').onkeydown = ev => { if (ev.key === 'Enter') $('#sb').click(); };
+    try {
+      const code = await SCAN.scan(v, toggle => { $('#st').hidden = false; $('#st').onclick = toggle; });
+      if (code) { buzz(60); productSheet(date, code); }
+      else if (v.isConnected) closeSheet();                       // the app went to the background: the camera is off
+    } catch (e) { if (v.isConnected) { v.parentElement.hidden = true; $('#sm').textContent = e.message + '. Escribe el número del código.'; } }
+  }
+  async function productSheet(date, code) {
+    openSheet(`<h2 style="margin-top:0">Buscando…</h2><p class="small mut" id="pw">${esc(code)}</p>`);
+    const here = $('#pw'); let p, err;
+    try { p = await findProduct(code); } catch (e) { err = e.message; }
+    if (!here.isConnected) return;                                // closed while searching
+    if (!p || !p.per) {
+      openSheet(`<h2 style="margin-top:0">${err ? 'Sin respuesta' : p ? esc(p.name) : 'No está en la base de datos'}</h2>
+        <p class="small">${err ? esc(err) : `${p ? 'Está en Open Food Facts, pero sin tabla nutricional.' : `Open Food Facts no tiene el código ${esc(code)}.`} Haz una <b>foto de la etiqueta</b> y pon en la nota cuánto has comido.`}</p>
+        <div class="row wrap">${err ? '<button class="btn primary grow" id="pr">Reintentar</button>' : '<button class="btn primary grow" id="pf">📷 Foto de la etiqueta</button>'}<button class="btn grow" id="ps">Otro código</button></div>`);
+      if (err) $('#pr').onclick = () => productSheet(date, code); else $('#pf').onclick = () => { closeSheet(); $('#fcam').click(); };
+      $('#ps').onclick = () => scanSheet(date);
+      return;
+    }
+    const hm = timeFor(date), u = p.unit, LAB = Object.fromEntries(MACROS.map(([k, l]) => [k, l.toLowerCase()]));
+    const sizes = [[p.serving, 'Ración'], [p.pack, 'Envase'], [p.pack / 2, '½ envase'], [100, '']].filter(([g], i, a) => g >= 1 && a.findIndex(x => x[0] === g) === i);
+    const miss = p.missing.filter(k => LAB[k]).map(k => LAB[k]);
+    const start = p.last || p.serving || (p.pack && p.pack <= 250 ? p.pack : 100);
+    openSheet(`<h2 style="margin-top:0">${esc(p.name)}</h2><p class="small mut">${esc([p.brand, p.qty].filter(Boolean).join(' · '))}</p>
+      ${p.odd ? '<div class="note">Las calorías no cuadran con los macros: compáralas con la etiqueta antes de guardar.</div>' : ''}
+      ${whenRow(hm)}
+      <label class="small">¿Cuánto has comido? (${u})<input id="pg" type="number" inputmode="decimal" min="1" step="any" class="sel" style="width:100%" value="${r1(start)}"></label>
+      <div class="row wrap" style="gap:6px;margin:8px 0">${sizes.map(([g, l]) => `<button class="btn small" data-g="${r1(g)}">${l ? l + ' · ' : ''}${r1(g)} ${u}</button>`).join('')}</div>
+      <table class="ftab"><tr><th></th><th class="num">100 ${u}</th><th class="num">Lo que comes</th></tr><tbody id="pt"></tbody></table>
+      ${miss.length ? `<p class="tiny mut">La ficha no trae ${esc(miss.join(', '))}: es una estimación o cuenta como 0.</p>` : ''}
+      <button class="btn primary big" id="psave" style="margin-top:10px">Guardar</button>
+      <p class="tiny mut">Datos: <a href="https://world.openfoodfacts.org/product/${esc(code)}" target="_blank" rel="noopener">Open Food Facts</a>, hechos por voluntarios. Vitaminas y minerales, aproximados.</p>`);
+    whenSync(hm);
+    const grams = () => { const g = parseFloat($('#pg').value.replace(',', '.')); return g > 0 && g <= 5000 ? g : 0; };
+    const show = () => { const g = grams();
+      $('#pt').innerHTML = [['kcal', 'Calorías', 'kcal'], ...MACROS].map(([k, l, un]) => `<tr><td>${l}</td><td class="num mut">${r1(p.per[k])} ${un}</td><td class="num"><b>${g ? (k === 'kcal' ? r0 : r1)(p.per[k] * g / 100) + ' ' + un : '–'}</b></td></tr>`).join('');
+      $('#psave').disabled = !g; };
+    $('#pg').oninput = show; show();
+    document.querySelectorAll('#sheet [data-g]').forEach(b => b.onclick = () => { $('#pg').value = b.dataset.g; show(); });
+    $('#psave').onclick = async () => {
+      const g = grams(), time = $('#ft').value || hm, slot = $('#fs').value, est = productEst(p, g);
+      closeSheet(); await keepProduct(Object.assign(p, {last: g}));
+      await addMeal({date, time, slot, title: p.name.slice(0, 60), note: `${[p.brand, r1(g) + ' ' + u].filter(Boolean).join(' · ')}`, est, by: 'barcode', code});
+      toast(`${r0(est.kcal)} kcal · ${r0(est.protein)} g proteína`); viewDay(date);
     };
   }
   function quickSheet(date) {
@@ -534,14 +643,14 @@ Write "title" (max 6 words), item names and "comment" in Spanish (Spain), addres
     if (!m) { app().innerHTML = '<div class="card"><h3>No encuentro ese plato</h3><p><a href="#/comida">Volver</a></p></div>'; return; }
     const e = m.est, c = await cfg();
     let html = `<p><a href="#/comida/${m.date}">‹ ${esc(nice(m.date))}</a></p><h1>${esc(m.title || 'Plato')}</h1>
-      <p class="mut small">${esc(m.time || '')} · ${esc(SLOT[m.slot] || '')}${m.by ? ` · ${m.by === 'quick' ? 'favorito' : m.by === 'claude' ? 'estimado por Claude en el chat' : 'estimado con ' + esc(modelName(m.by.replace('app:', '')))}` : ''}</p>
+      <p class="mut small">${esc(m.time || '')} · ${esc(SLOT[m.slot] || '')}${m.by ? ` · ${{quick: 'favorito', claude: 'estimado por Claude en el chat', barcode: 'código de barras', manual: 'a mano'}[m.by] || 'estimado con ' + esc(modelName(m.by.replace('app:', '')))}` : ''}</p>
       ${m.photo ? `<img class="fbig" data-fimg="${m.id}" data-big="1" alt="Foto del plato">` : ''}
       ${m.note ? `<p class="small">📝 ${esc(m.note)}</p>` : ''}`;
     if (e) {
       html += `<div class="card"><div class="row between"><div class="big-num">${r0(e.kcal)}<span class="mut" style="font-size:1rem"> kcal</span></div>${e.confidence ? `<span class="chip ${e.confidence === 'baja' ? 'warn' : 'acc'}">confianza ${esc(e.confidence)}</span>` : ''}</div>
         <div class="fmac">${MACROS.map(([k, lab]) => `<div><b>${r0(e[k])} g</b><span>${lab}</span></div>`).join('')}</div>
         ${e.comment ? `<p class="small" style="margin-bottom:0">💬 ${esc(e.comment)}</p>` : ''}</div>`;
-      if ((e.items || []).length) html += `<div class="card"><h3>Qué ve en el plato</h3><table class="ftab"><tr><th>Alimento</th><th class="num">g</th><th class="num">kcal</th><th class="num">prot.</th></tr>
+      if ((e.items || []).length) html += `<div class="card"><h3>${m.by === 'barcode' ? 'Producto' : 'Qué ve en el plato'}</h3><table class="ftab"><tr><th>Alimento</th><th class="num">g</th><th class="num">kcal</th><th class="num">prot.</th></tr>
         ${e.items.map(i => `<tr><td>${esc(i.name)}</td><td class="num">${r0(i.grams)}</td><td class="num">${r0(i.kcal)}</td><td class="num">${r1(i.protein)}</td></tr>`).join('')}</table></div>`;
       html += `<div class="row wrap"><button class="btn grow" data-m="less">− Comí menos</button><button class="btn grow" data-m="more">+ Comí más</button><button class="btn ghost" data-m="edit">✏️</button></div>`;
     } else {
@@ -549,7 +658,7 @@ Write "title" (max 6 words), item names and "comment" in Spanish (Spain), addres
         <p class="tiny mut">${c.key ? '' : 'Sin API key: pídeselo a Claude en el chat («estima mis comidas pendientes»), o mete los números a mano.'}</p>
         <div class="row wrap"><button class="btn ghost" data-m="edit">✏️ Meter a mano</button></div></div>`;
     }
-    html += `<div class="row wrap" style="margin-top:12px">${c.key && m.status !== 'busy' ? `<button class="btn" data-m="redo">🔄 ${e ? 'Volver a estimar' : 'Estimar ahora'}</button>` : ''}<button class="btn ghost" data-m="del">🗑 Borrar</button></div>`;
+    html += `<div class="row wrap" style="margin-top:12px">${c.key && m.status !== 'busy' && m.by !== 'barcode' ? `<button class="btn" data-m="redo">🔄 ${e ? 'Volver a estimar' : 'Estimar ahora'}</button>` : ''}<button class="btn ghost" data-m="del">🗑 Borrar</button></div>`;
     app().innerHTML = html;
     hydratePhotos();
     app().onclick = async ev => {
